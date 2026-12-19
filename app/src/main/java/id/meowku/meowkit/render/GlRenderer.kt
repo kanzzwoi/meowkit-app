@@ -48,7 +48,10 @@ import kotlin.math.roundToInt
  * shader membalik gl_Position.y supaya FBO menyimpan gambar dengan
  * konvensi itu, sama seperti bitmap yang diunggah GLUtils.
  */
-class GlEngine(private val shaderSources: Map<String, String>) {
+class GlEngine(
+    private val shaderSources: Map<String, String>,
+    private val liveText: LiveTextData? = null
+) {
 
     private var display: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var context: EGLContext = EGL14.EGL_NO_CONTEXT
@@ -393,7 +396,23 @@ class GlEngine(private val shaderSources: Map<String, String>) {
             )
             canvas.save()
             canvas.concat(canvasMatrix)
-            drawTextLayer(canvas, spec)
+            // Jalur utama: glyph asli template dari liveText, digambar
+            // pas ke box layer (rasio program = rasio box, terbukti).
+            val glyphBitmap = liveText?.programBitmap(spec.programKey, spec.fillColor)
+            if (glyphBitmap != null) {
+                paint.style = Paint.Style.FILL
+                paint.alpha = 255
+                canvas.drawBitmap(
+                    glyphBitmap, null,
+                    RectF(
+                        spec.box[0], spec.box[1],
+                        spec.box[0] + spec.box[2], spec.box[1] + spec.box[3]
+                    ),
+                    paint
+                )
+            } else {
+                drawTextLayer(canvas, spec)
+            }
             canvas.restore()
             return
         }
@@ -471,11 +490,29 @@ class GlEngine(private val shaderSources: Map<String, String>) {
 
     private fun drawTextLayer(canvas: Canvas, spec: TextSpec) {
         val lines = spec.text.split("\n")
-        if (lines.isEmpty()) return
-        val boxX = spec.box[0]
-        val boxY = spec.box[1]
-        val boxW = max(0.01f, spec.box[2])
-        val boxH = max(0.01f, spec.box[3])
+        if (lines.isEmpty() || spec.text.isBlank()) return
+        // Box anisotropik: x fraksi lebar layer, y fraksi tinggi layer.
+        // Gambar dalam ruang piksel layer supaya glyph tidak gepeng
+        // sebesar rasio aspek layer (median 6,5x di sampel nyata).
+        val layerW = if (spec.layerWidthPx > 0f) spec.layerWidthPx else 1000f
+        val layerH = if (spec.layerHeightPx > 0f) spec.layerHeightPx else 1000f
+        canvas.save()
+        canvas.scale(1f / layerW, 1f / layerH)
+        try {
+            drawTextLayerPx(canvas, spec, layerW, layerH, lines)
+        } finally {
+            canvas.restore()
+        }
+    }
+
+    private fun drawTextLayerPx(
+        canvas: Canvas, spec: TextSpec,
+        layerW: Float, layerH: Float, lines: List<String>
+    ) {
+        val boxX = spec.box[0] * layerW
+        val boxY = spec.box[1] * layerH
+        val boxW = max(1f, spec.box[2] * layerW)
+        val boxH = max(1f, spec.box[3] * layerH)
         val lower = spec.fontName.lowercase()
         paint.typeface = when {
             lower.contains("bold") || lower.contains("black") ||

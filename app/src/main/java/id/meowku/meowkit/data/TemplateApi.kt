@@ -347,7 +347,7 @@ object TemplateApi {
             connectTimeout = 15_000
             readTimeout = 30_000
             setRequestProperty("Accept", "application/json")
-            setRequestProperty("User-Agent", "MeowkitApp/0.4.0 (Android)")
+            setRequestProperty("User-Agent", "MeowkitApp/0.5.0 (Android)")
         }
 
     private fun loadCookies(context: Context): String? =

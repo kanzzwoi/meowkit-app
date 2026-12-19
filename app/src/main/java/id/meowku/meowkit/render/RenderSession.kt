@@ -30,13 +30,14 @@ class RenderSession private constructor(
     private val assetBitmaps: Map<String, Bitmap>,
     private val tracks: FloatArray?,
     shaderSources: Map<String, String>,
+    liveText: LiveTextData? = null,
     val notes: List<String>
 ) {
     private val executor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "meowkit-render").apply { isDaemon = true }
     }
     val dispatcher: CoroutineDispatcher = executor.asCoroutineDispatcher()
-    private val engine = GlEngine(shaderSources)
+    private val engine = GlEngine(shaderSources, liveText)
     private val simpleDrawer: SimpleFrameDrawer? =
         if (plan is SimplePlan) SimpleFrameDrawer(plan, photos) else null
 
@@ -164,6 +165,7 @@ class RenderSession private constructor(
             val tracks: FloatArray?,
             val shaderSources: Map<String, String>,
             val assetBytes: Map<String, ByteArray>,
+            val liveText: LiveTextData?,
             val notes: List<String>
         )
 
@@ -198,6 +200,7 @@ class RenderSession private constructor(
             var effectivePlan = plan
             var tracks: FloatArray? = null
             var shaderSources: Map<String, String> = emptyMap()
+            var liveText: LiveTextData? = null
             val assetBitmaps = mutableMapOf<String, Bitmap>()
             if (plan is AmPlan) {
                 try {
@@ -230,12 +233,29 @@ class RenderSession private constructor(
                                     "Satu gambar bawaan template gagal diunduh dan dilewati."
                             }
                         }
+                        // Glyph teks asli template (liveText). Gagal unduh
+                        // bukan fatal: teks digambar ulang sebagai fallback.
+                        var downloadedLiveText: LiveTextData? = null
+                        if (plan.liveTextFile != null) {
+                            try {
+                                downloadedLiveText = LiveTextData.parse(
+                                    TemplateJob.downloadBytes(
+                                        TemplateJob.amAssetUrl(item.id, plan.liveTextFile)
+                                    )
+                                )
+                            } catch (e: Exception) {
+                                dataNotes += "Data teks asli template gagal " +
+                                    "diunduh, teks digambar ulang."
+                            }
+                        }
                         TemplateData(
-                            downloadedTracks, downloadedShaders, assetBytes, dataNotes
+                            downloadedTracks, downloadedShaders, assetBytes,
+                            downloadedLiveText, dataNotes
                         ).also { synchronized(dataCache) { dataCache[item.id] = it } }
                     }
                     tracks = data.tracks
                     shaderSources = data.shaderSources
+                    liveText = data.liveText
                     notes += data.notes
                     for ((file, bytes) in data.assetBytes) {
                         VideoExporter.decodeBytes(bytes)?.let { assetBitmaps[file] = it }
@@ -260,6 +280,7 @@ class RenderSession private constructor(
                 assetBitmaps = assetBitmaps,
                 tracks = tracks,
                 shaderSources = shaderSources,
+                liveText = liveText,
                 notes = notes
             )
         }

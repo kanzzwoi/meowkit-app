@@ -222,4 +222,76 @@ class RenderPlanTest {
         assertEquals(720 to 720, outputSizeFor(720, 720, ExportSettings.FULL_HD))
         assertEquals(true, estimatedExportMb(720, 1280, ExportSettings.HD, 19.0) > 1.0)
     }
+
+    @Test
+    fun catalogAutoplayOnlyAfterIdle() {
+        val visible = listOf("a", "b", "c", "d", "e")
+        // Baru berhenti / masih scroll: cover diam, tidak ada pemutar.
+        assertTrue(catalogAutoplayKeys(visible, false, 1_000, true).isEmpty())
+        assertTrue(catalogAutoplayKeys(visible, true, 10_000, true).isEmpty())
+        assertTrue(catalogAutoplayKeys(visible, false, 10_000, false).isEmpty())
+        // Berdiam >3 detik: maks 3 kartu teratas yang terlihat.
+        assertEquals(setOf("a", "b", "c"), catalogAutoplayKeys(visible, false, 3_001, true))
+        assertEquals(setOf("a", "b"), catalogAutoplayKeys(visible, false, 5_000, true, maxPlayers = 2))
+    }
+
+    @Test
+    fun catalogHeaderCollapsesOnScroll() {
+        assertEquals(false, catalogHeaderCollapsed(0, 0))
+        assertEquals(false, catalogHeaderCollapsed(0, 10))
+        assertEquals(true, catalogHeaderCollapsed(0, 100))
+        assertEquals(true, catalogHeaderCollapsed(2, 0))
+    }
+
+    @Test
+    fun previewStopsAtEndNoLoop() {
+        val dur = 19_000_000L
+        assertEquals(PreviewEndState(5_000_000L, false), previewPositionAt(0L, 5_000_000L, dur))
+        assertEquals(PreviewEndState(dur, true), previewPositionAt(18_000_000L, 2_000_000L, dur))
+        assertEquals(PreviewEndState(dur, true), previewPositionAt(dur, 1_000_000L, dur))
+    }
+
+    @Test
+    fun exportFpsOptions() {
+        assertEquals(60, ExportSettings.HD.withFps(60).fps)
+        assertEquals(30, ExportSettings.HD.withFps(24).fps)
+        assertEquals(570, exportFrameCount(19_000_000L, 30))
+        assertEquals(1140, exportFrameCount(19_000_000L, 60))
+        assertTrue(
+            estimatedExportMb(720, 1280, ExportSettings.HD.withFps(60), 19.0) >
+                estimatedExportMb(720, 1280, ExportSettings.HD.withFps(30), 19.0)
+        )
+    }
+
+    @Test
+    fun cropTransformRect() {
+        // Tengah tanpa zoom = cover crop biasa.
+        assertEquals(
+            coverCropRect(1000, 500, 1f),
+            cropRectForTransform(1000, 500, 1f, CropTransform())
+        )
+        // Zoom 2x: rect separuh, tetap di dalam gambar dan rasio terjaga.
+        val zoomed = cropRectForTransform(1000, 500, 1f, CropTransform(scale = 2f))
+        assertEquals(250, zoomed.width)
+        assertEquals(250, zoomed.height)
+        // Pan ekstrem tetap ter-clamp di dalam gambar.
+        val panned = cropRectForTransform(1000, 500, 1f, CropTransform(2f, 0.5f, -0.5f))
+        assertTrue(panned.left >= 0 && panned.right <= 1000)
+        assertTrue(panned.top >= 0 && panned.bottom <= 500)
+        // Rasio 9:16 dari foto landscape.
+        val tall = cropRectForTransform(1920, 1080, 9f / 16f, CropTransform())
+        assertEquals(9f / 16f, tall.width.toFloat() / tall.height, 0.01f)
+    }
+
+    @Test
+    fun fittedCanvasHasNoBlackBars() {
+        // Ruang 332x520 (editor 360px), template 1:1 -> persegi 332x332.
+        assertEquals(332f to 332f, fittedCanvasSize(332f, 520f, 1f))
+        // 9:16 -> tinggi penuh.
+        val (w, h) = fittedCanvasSize(332f, 520f, 9f / 16f)
+        assertEquals(520f, h, 0.1f)
+        assertEquals(9f / 16f, w / h, 0.001f)
+        // 16:9 -> lebar penuh.
+        assertEquals(332f to 186.75f, fittedCanvasSize(332f, 520f, 16f / 9f))
+    }
 }

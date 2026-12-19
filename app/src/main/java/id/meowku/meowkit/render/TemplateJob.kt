@@ -54,7 +54,8 @@ class AmPlan(
     val root: AmScene,
     val tracksFile: String?,
     val shaderFiles: Map<String, String>,
-    val slotStartsUs: List<Long>
+    val slotStartsUs: List<Long>,
+    val liveTextFile: String? = null
 ) : RenderPlan {
     override val modeLabel: String = "Mode layer + efek template"
     override val modeDescription: String =
@@ -133,7 +134,11 @@ class TextSpec(
     val fontName: String,
     val fillColor: Int,
     val strokeColor: Int,
-    val box: FloatArray // x, y, w, h dalam koordinat normal layer
+    val box: FloatArray, // x, y, w, h dalam koordinat normal layer
+    val rect: FloatArray = box, // batas teks normal layer (fallback box nol)
+    val layerWidthPx: Float = 0f, // acLayerSize: box anisotropik thd ini
+    val layerHeightPx: Float = 0f,
+    val programKey: String? = null // kunci program glyph liveText (content.files[0])
 )
 
 class AmLayer(
@@ -373,7 +378,8 @@ object TemplateJob {
             bgColor = bgColor, root = rootScene,
             tracksFile = scene.optString("tracks", "").ifBlank { null },
             shaderFiles = shaderFiles,
-            slotStartsUs = slotStarts
+            slotStartsUs = slotStarts,
+            liveTextFile = scene.optString("liveText", "").ifBlank { null }
         )
     }
 
@@ -537,30 +543,45 @@ object TemplateJob {
                 )
             }
             "text" -> {
-                val entry = ctx.textsById[l.optString("id", "")]
-                val text = entry?.optString("text", "") ?: ""
-                if (text.isBlank() || content == null) {
+                if (content == null) {
                     ctx.features += "teks template"
                     return null
                 }
-                ctx.features += "font teks template digambar ulang dengan font pendekatan"
-                val boxArr = content.optJSONArray("box")
-                    ?: content.optJSONArray("rect")
-                val box = FloatArray(4) { i ->
-                    boxArr?.optDouble(i, if (i < 2) 0.0 else 1.0)?.toFloat()
-                        ?: if (i < 2) 0f else 1f
+                val entry = ctx.textsById[l.optString("id", "")]
+                val text = entry?.optString("text", "") ?: ""
+                // Layer teks per-huruf (parts) tidak ada di texts[], tapi
+                // program glyph-nya ada di liveText (content.files[0]).
+                // Jangan dibuang: itu 28% layer teks di sampel nyata.
+                val programKey = content.optJSONArray("files")
+                    ?.optString(0, "")?.ifBlank { null }
+                if (text.isBlank() && programKey == null) {
+                    ctx.features += "teks template"
+                    return null
                 }
+                fun rectOf(arr: org.json.JSONArray?): FloatArray? {
+                    if (arr == null || arr.length() < 4) return null
+                    val r = FloatArray(4) { i -> arr.optDouble(i, 0.0).toFloat() }
+                    return if (r[2] > 0f && r[3] > 0f) r else null
+                }
+                val rect = rectOf(content.optJSONArray("rect"))
+                // box bisa nol (kasus nyata) -> pakai rect.
+                val box = rectOf(content.optJSONArray("box")) ?: rect
+                    ?: floatArrayOf(0f, 0f, 1f, 1f)
+                val fill = colorFromArray(content.optJSONArray("fillColor"))
+                val stroke = colorFromArray(content.optJSONArray("strokeColor"))
                 return base(
                     kind = LayerKind.TEXT,
                     textSpec = TextSpec(
                         text = text,
                         align = entry?.optString("align", "center") ?: "center",
                         fontName = entry?.optString("font_name", "") ?: "",
-                        fillColor = colorFromArray(content.optJSONArray("fillColor"))
-                            ?: Color.WHITE,
-                        strokeColor = colorFromArray(content.optJSONArray("strokeColor"))
-                            ?: Color.TRANSPARENT,
-                        box = box
+                        fillColor = fill ?: Color.WHITE,
+                        strokeColor = stroke ?: Color.TRANSPARENT,
+                        box = box,
+                        rect = rect ?: box,
+                        layerWidthPx = layerSize?.getOrNull(0) ?: 0f,
+                        layerHeightPx = layerSize?.getOrNull(1) ?: 0f,
+                        programKey = programKey
                     )
                 )
             }
@@ -778,7 +799,7 @@ object TemplateJob {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 15_000
             readTimeout = 60_000
-            setRequestProperty("User-Agent", "MeowkitApp/0.4.0 (Android)")
+            setRequestProperty("User-Agent", "MeowkitApp/0.5.0 (Android)")
             setRequestProperty("Accept-Encoding", "identity")
         }
         try {

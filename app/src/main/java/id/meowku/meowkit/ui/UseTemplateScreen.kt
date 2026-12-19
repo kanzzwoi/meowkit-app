@@ -15,6 +15,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -69,7 +70,11 @@ import id.meowku.meowkit.render.ExportSettings
 import id.meowku.meowkit.render.RenderPlan
 import id.meowku.meowkit.render.RenderSession
 import id.meowku.meowkit.render.TemplateRendererProvider
+import id.meowku.meowkit.render.EXPORT_FPS_OPTIONS
 import id.meowku.meowkit.render.estimatedExportMb
+import id.meowku.meowkit.render.fittedCanvasSize
+import id.meowku.meowkit.render.previewPositionAt
+import id.meowku.meowkit.render.withFps
 import id.meowku.meowkit.render.formatTimeLabel
 import id.meowku.meowkit.render.outputSizeFor
 import kotlinx.coroutines.CancellationException
@@ -99,11 +104,13 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
     var preparing by remember(item.id) { mutableStateOf(false) }
     var frameBitmap by remember(item.id) { mutableStateOf<Bitmap?>(null) }
     var playing by remember(item.id) { mutableStateOf(true) }
+    var ended by remember(item.id) { mutableStateOf(false) }
     var muted by remember(item.id) { mutableStateOf(false) }
     var positionUs by remember(item.id) { mutableLongStateOf(0L) }
     var scrubbing by remember(item.id) { mutableStateOf(false) }
     var pendingSlot by remember(item.id) { mutableIntStateOf(-1) }
     var slotMenu by remember(item.id) { mutableIntStateOf(-1) }
+    var cropSlot by remember(item.id) { mutableIntStateOf(-1) }
     var exporting by remember(item.id) { mutableStateOf(false) }
     var progress by remember(item.id) { mutableIntStateOf(0) }
     var stage by remember(item.id) { mutableStateOf("") }
@@ -111,6 +118,7 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
     var showResult by remember(item.id) { mutableStateOf(false) }
     var showExportSheet by remember(item.id) { mutableStateOf(false) }
     var exportSettings by remember(item.id) { mutableStateOf(ExportSettings.HD) }
+    var exportFps by remember(item.id) { mutableIntStateOf(30) }
     var showInfo by remember(item.id) { mutableStateOf(false) }
     var error by remember(item.id) { mutableStateOf<String?>(null) }
     var exportJob by remember(item.id) { mutableStateOf<Job?>(null) }
@@ -121,7 +129,11 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
     val allFilled = filledCount >= slotCount
     val canExport = allFilled && session != null && !preparing && !exporting
 
-    val musicPlayer = remember(item.id) { ExoPlayer.Builder(context).build() }
+    val musicPlayer = remember(item.id) {
+        ExoPlayer.Builder(context).build().apply {
+            repeatMode = ExoPlayer.REPEAT_MODE_OFF
+        }
+    }
     DisposableEffect(musicPlayer) { onDispose { musicPlayer.release() } }
     LaunchedEffect(plan?.audioUrl) {
         val url = plan?.audioUrl
@@ -173,13 +185,20 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
     fun syncMusic(posUs: Long, forceSeek: Boolean = false) {
         val currentPlan = plan ?: return
         if (currentPlan.audioUrl == null) return
+        val timelineStartMs = (currentPlan.audioTimelineStartS * 1000).toLong()
+        val posMs = posUs / 1000
         val targetMs = (currentPlan.audioStartS * 1000).toLong() +
-            (posUs / 1000 - (currentPlan.audioTimelineStartS * 1000).toLong()).coerceAtLeast(0L)
+            (posMs - timelineStartMs).coerceAtLeast(0L)
         try {
-            if (forceSeek || kotlin.math.abs(musicPlayer.currentPosition - targetMs) > 600) {
+            if (forceSeek || kotlin.math.abs(musicPlayer.currentPosition - targetMs) > 250) {
                 musicPlayer.seekTo(targetMs)
             }
-            if (playing && !scrubbing && !exporting) musicPlayer.play() else musicPlayer.pause()
+            // Musik hanya bunyi di jendela timeline-nya dan berhenti di akhir.
+            if (playing && !ended && !scrubbing && !exporting && posMs >= timelineStartMs) {
+                musicPlayer.play()
+            } else {
+                musicPlayer.pause()
+            }
         } catch (e: Exception) {
             // Sinkron musik usaha terbaik.
         }
@@ -198,23 +217,36 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
         }
         var startPos = positionUs
         var startNanos = System.nanoTime()
+        var lastSyncMs = 0L
         syncMusic(startPos, forceSeek = true)
         while (true) {
             val elapsedUs = (System.nanoTime() - startNanos) / 1000
-            var pos = startPos + elapsedUs
-            if (pos >= durationUs) {
-                pos %= durationUs
-                startPos = pos
-                startNanos = System.nanoTime()
-                syncMusic(pos, forceSeek = true)
-            }
-            positionUs = pos
+            val state = previewPositionAt(startPos, elapsedUs, durationUs)
+            positionUs = state.positionUs
             try {
-                frameBitmap = currentSession.renderPreviewFrame(pos)
+                frameBitmap = currentSession.renderPreviewFrame(state.positionUs)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 delay(100)
+            }
+            if (state.ended) {
+                // Durasi habis: berhenti, tidak loop. User pencet play
+                // lagi untuk memutar ulang dari awal.
+                ended = true
+                playing = false
+                try {
+                    musicPlayer.pause()
+                } catch (e: Exception) {
+                    // Abaikan.
+                }
+                break
+            }
+            // Jaga sinkron musik selama jalan (drift >250ms dikoreksi).
+            val nowMs = System.currentTimeMillis()
+            if (nowMs - lastSyncMs >= 500) {
+                lastSyncMs = nowMs
+                syncMusic(state.positionUs)
             }
         }
     }
@@ -227,11 +259,6 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
             photos = photos.toMutableList().also { it[slot] = uri }
         }
         pendingSlot = -1
-    }
-    val multiPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickMultipleVisualMedia(slotCount.coerceAtLeast(2))
-    ) { uris ->
-        if (uris.isNotEmpty()) photos = List(slotCount) { uris.getOrNull(it) }
     }
     fun pickPhoto(slot: Int) {
         pendingSlot = slot
@@ -294,22 +321,22 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
             }
         }
 
-        // ---- Canvas preview besar ----
-        Box(
+        // ---- Canvas preview besar, pas rasio template (tanpa bar hitam) ----
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
                 .padding(horizontal = 14.dp),
             contentAlignment = Alignment.Center
         ) {
-            MkShadowBox(
-                modifier = Modifier.fillMaxHeight(),
-                radius = 18.dp
-            ) {
+            val (canvasW, canvasH) = fittedCanvasSize(
+                maxWidth.value, maxHeight.value, ratio
+            )
+            MkShadowBox(radius = 18.dp) {
                 Box(
                     modifier = Modifier
-                        .fillMaxHeight()
-                        .aspectRatio(ratio)
+                        .width(canvasW.dp)
+                        .height(canvasH.dp)
                         .clip(RoundedCornerShape(18.dp))
                         .background(Color.Black)
                         .border(2.dp, Mk.Ink, RoundedCornerShape(18.dp)),
@@ -373,7 +400,16 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
                     .clip(CircleShape)
                     .background(Mk.Accent)
                     .border(2.dp, Mk.Ink, CircleShape)
-                    .clickable(enabled = session != null && !exporting) { playing = !playing },
+                    .clickable(enabled = session != null && !exporting) {
+                        if (ended) {
+                            // Putar ulang dari awal.
+                            ended = false
+                            positionUs = 0L
+                            playing = true
+                        } else {
+                            playing = !playing
+                        }
+                    },
                 contentAlignment = Alignment.Center
             ) {
                 Text(
@@ -401,6 +437,7 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
             onValueChange = { value ->
                 scrubbing = true
                 positionUs = (value * durationUs).toLong()
+                if (positionUs < durationUs) ended = false
             },
             onValueChangeFinished = {
                 scrubbing = false
@@ -435,32 +472,6 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
                     enabled = !exporting
                 ) {
                     if (photos.getOrNull(index) == null) pickPhoto(index) else slotMenu = index
-                }
-            }
-            if (slotCount > 1) {
-                Column(
-                    modifier = Modifier
-                        .width(76.dp)
-                        .height(96.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(Mk.Surface)
-                        .border(2.dp, Mk.Ink, RoundedCornerShape(14.dp))
-                        .clickable(enabled = !exporting) {
-                            multiPicker.launch(
-                                PickVisualMediaRequest(
-                                    ActivityResultContracts.PickVisualMedia.ImageOnly
-                                )
-                            )
-                        }
-                        .padding(6.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    Text("▦", fontSize = 20.sp, color = Mk.Ink, fontWeight = FontWeight.Bold)
-                    Text(
-                        "Pilih semua",
-                        fontSize = 11.sp, color = Mk.Ink, fontWeight = FontWeight.Bold
-                    )
                 }
             }
         }
@@ -517,6 +528,29 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
                     "Pilih resolusi. Makin tinggi makin tajam, makin lama dan besar filenya.",
                     fontSize = 13.sp, color = Mk.Muted
                 )
+                Spacer(Modifier.height(12.dp))
+                Text("Frame rate", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Mk.Ink)
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    for (fps in EXPORT_FPS_OPTIONS) {
+                        val selectedFps = exportFps == fps
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (selectedFps) Mk.Accent else Mk.Surface)
+                                .border(2.dp, Mk.Ink, RoundedCornerShape(12.dp))
+                                .clickable { exportFps = fps }
+                                .padding(vertical = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                "$fps fps" + if (fps == 60) " · mulus" else " · standar",
+                                fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Mk.Ink
+                            )
+                        }
+                    }
+                }
                 Spacer(Modifier.height(14.dp))
                 for (option in ExportSettings.ALL) {
                     val currentPlan = plan
@@ -526,7 +560,7 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
                         0 to 0
                     }
                     val est = if (currentPlan != null) {
-                        estimatedExportMb(w, h, option, currentPlan.durationS)
+                        estimatedExportMb(w, h, option.withFps(exportFps), currentPlan.durationS)
                     } else {
                         0.0
                     }
@@ -547,7 +581,7 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
                                     fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Mk.Ink
                                 )
                                 Text(
-                                    "$w×$h · ${option.fps} fps · ±${"%.1f".format(est)} MB",
+                                    "$w×$h · $exportFps fps · ±${"%.1f".format(est)} MB",
                                     fontSize = 12.sp, color = Mk.Muted
                                 )
                             }
@@ -578,7 +612,7 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
                     stage = "Memulai export…"
                     result = null
                     error = null
-                    val settings = exportSettings
+                    val settings = exportSettings.withFps(exportFps)
                     exportJob = scope.launch {
                         try {
                             val done = renderer.export(
@@ -740,7 +774,7 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
         )
     }
 
-    // ---- Menu slot terisi ----
+    // ---- Menu slot terisi: Ganti / Crop / Hapus ----
     if (slotMenu >= 0) {
         val index = slotMenu
         AlertDialog(
@@ -749,10 +783,16 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
             title = { Text("Foto ${index + 1}", fontWeight = FontWeight.Bold, color = Mk.Ink) },
             text = { Text("Mau diapakan foto di kotak ini?", color = Mk.Muted) },
             confirmButton = {
-                TextButton(onClick = {
-                    slotMenu = -1
-                    pickPhoto(index)
-                }) { Text("Ganti foto", color = Mk.Ink, fontWeight = FontWeight.Bold) }
+                Row {
+                    TextButton(onClick = {
+                        slotMenu = -1
+                        pickPhoto(index)
+                    }) { Text("Ganti", color = Mk.Ink, fontWeight = FontWeight.Bold) }
+                    TextButton(onClick = {
+                        slotMenu = -1
+                        cropSlot = index
+                    }) { Text("Crop", color = Mk.Ink, fontWeight = FontWeight.Bold) }
+                }
             },
             dismissButton = {
                 Row {
@@ -760,8 +800,25 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
                         photos = photos.toMutableList().also { it[index] = null }
                         slotMenu = -1
                     }) { Text("Hapus", color = Mk.Danger) }
-                    TextButton(onClick = { slotMenu = -1 }) { Text("Batal", color = Mk.Muted) }
+                    TextButton(onClick = { slotMenu = -1 }) {
+                        Text("Batal", color = Mk.Muted)
+                    }
                 }
+            }
+        )
+    }
+
+    // ---- Crop foto slot terpilih ----
+    val cropIndex = cropSlot
+    val cropUri = if (cropIndex >= 0) photos.getOrNull(cropIndex) else null
+    if (cropIndex >= 0 && cropUri != null) {
+        CropPhotoDialog(
+            uri = cropUri,
+            frameAspect = ratio,
+            onDismiss = { cropSlot = -1 },
+            onCropped = { croppedUri ->
+                photos = photos.toMutableList().also { it[cropIndex] = croppedUri }
+                cropSlot = -1
             }
         )
     }

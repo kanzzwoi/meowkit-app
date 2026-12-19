@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -46,13 +47,20 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
+import androidx.compose.foundation.Image
+import androidx.compose.ui.res.painterResource
+import id.meowku.meowkit.R
 import id.meowku.meowkit.data.TemplateApi
 import id.meowku.meowkit.data.TemplateItem
+import id.meowku.meowkit.render.catalogAutoplayKeys
+import id.meowku.meowkit.render.catalogHeaderCollapsed
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 enum class TemplateFilter(val label: String, val app: String?) {
@@ -135,37 +143,78 @@ fun TemplateScreen(state: CatalogState, isActive: Boolean = true, onOpenTemplate
             }
         }
     }
-    // Autoplay hemat: hanya 4 kartu teratas yang terlihat, muted, loop.
-    val autoplayKeys by remember {
+    // Autoplay hemat v0.5: cover diam secara default. Preview baru jalan
+    // setelah user berhenti scroll dan berdiam >3 detik, hanya kartu yang
+    // masuk radius terlihat (maks 3), dan berhenti begitu user scroll lagi.
+    val scrolling by remember {
+        derivedStateOf { state.gridState.isScrollInProgress }
+    }
+    var idleMs by remember { mutableStateOf(0L) }
+    LaunchedEffect(scrolling, isActive) {
+        idleMs = 0L
+        if (!scrolling && isActive) {
+            val start = System.currentTimeMillis()
+            while (true) {
+                delay(250)
+                idleMs = System.currentTimeMillis() - start
+                if (idleMs >= 3_000L) break
+            }
+        }
+    }
+    val visibleKeys by remember {
         derivedStateOf {
             state.gridState.layoutInfo.visibleItemsInfo
                 .mapNotNull { it.key as? String }
-                .take(4)
-                .toSet()
         }
     }
+    val autoplayKeys = catalogAutoplayKeys(
+        visibleKeys = visibleKeys,
+        isScrolling = scrolling,
+        idleMs = idleMs,
+        isActive = isActive,
+        maxPlayers = 3
+    )
+    val headerCollapsed by remember {
+        derivedStateOf {
+            catalogHeaderCollapsed(
+                state.gridState.firstVisibleItemIndex,
+                state.gridState.firstVisibleItemScrollOffset
+            )
+        }
+    }
+    var infoExpanded by remember { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxSize().background(Mk.Bg)) {
-        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
-            Text(
-                "Template Viral",
-                fontSize = 24.sp,
-                fontWeight = FontWeight.Bold,
-                color = Mk.Ink
-            )
-            Spacer(Modifier.height(2.dp))
-            Text(
-                when {
-                    state.total > 0 && state.fullyLoaded ->
-                        "${state.total} template siap dipakai"
-                    state.total > 0 ->
-                        "Memuat ${state.items.size} dari ${state.total} template…"
-                    else -> "Ketuk template untuk lihat preview-nya"
-                },
-                fontSize = 13.sp,
-                color = Mk.Muted
-            )
-            Spacer(Modifier.height(12.dp))
+        // Header ringkas: menyusut saat scroll supaya area template luas.
+        // Saat menyusut yang tersisa hanya baris filter di bawah.
+        androidx.compose.animation.AnimatedVisibility(visible = !headerCollapsed) {
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                // Logo sama dengan logo Meowkit di web (pojok kiri atas).
+                Image(
+                    painter = painterResource(R.drawable.meowkit_logo),
+                    contentDescription = "Logo Meowkit",
+                    modifier = Modifier.size(34.dp).clip(RoundedCornerShape(8.dp))
+                )
+                Spacer(Modifier.size(8.dp))
+                Text(
+                    "Template Viral",
+                    fontSize = 21.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Mk.Ink
+                )
+                Spacer(Modifier.size(8.dp))
+                Text(
+                    when {
+                        state.total > 0 && state.fullyLoaded -> "· ${state.total} template"
+                        state.total > 0 -> "· memuat ${state.items.size}/${state.total}…"
+                        else -> ""
+                    },
+                    fontSize = 12.sp,
+                    color = Mk.Muted
+                )
+            }
+            Spacer(Modifier.height(8.dp))
             OutlinedTextField(
                 value = state.query,
                 onValueChange = { state.query = it },
@@ -178,9 +227,9 @@ fun TemplateScreen(state: CatalogState, isActive: Boolean = true, onOpenTemplate
                     focusedBorderColor = Mk.Accent,
                     unfocusedBorderColor = Mk.Border
                 ),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier.fillMaxWidth().height(50.dp)
             )
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(8.dp))
             // Tempel link template lain (CapCut/Alight Motion/TikTok/YouTube).
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -199,7 +248,7 @@ fun TemplateScreen(state: CatalogState, isActive: Boolean = true, onOpenTemplate
                         focusedBorderColor = Mk.Ink,
                         unfocusedBorderColor = Mk.Ink
                     ),
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f).height(50.dp)
                 )
                 Box(
                     modifier = Modifier
@@ -237,15 +286,22 @@ fun TemplateScreen(state: CatalogState, isActive: Boolean = true, onOpenTemplate
                     )
                 }
             }
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(5.dp))
             Text(
                 importStep ?: importError
-                    ?: "Punya template lain? Tempel link CapCut / Alight Motion / " +
-                        "TikTok / YouTube di atas, nanti langsung bisa diedit di sini.",
+                    ?: if (infoExpanded) {
+                        "Punya template lain? Tempel link CapCut / Alight Motion / " +
+                            "TikTok / YouTube di atas, nanti langsung bisa diedit di sini. Ketuk untuk tutup."
+                    } else {
+                        "Punya template lain? Tempel link-nya di atas ⓘ"
+                    },
                 fontSize = 12.sp,
-                color = if (importError != null) Mk.Danger else Mk.Muted
+                color = if (importError != null) Mk.Danger else Mk.Muted,
+                modifier = Modifier.clickable { infoExpanded = !infoExpanded }
             )
-            Spacer(Modifier.height(10.dp))
+        }
+        }
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TemplateFilter.entries.forEach { f ->
                     val selected = state.filter == f
@@ -491,10 +547,11 @@ private fun TemplateCard(item: TemplateItem, variantCount: Int = 1, autoplay: Bo
 }
 
 
-/** Preview video katalog: autoplay muted loop, hanya untuk kartu terlihat. */
+/** Preview video katalog: hanya jalan setelah user berdiam >3 detik. */
 @Composable
 private fun AutoplayPreview(item: TemplateItem) {
     val context = LocalContext.current
+    var ready by remember(item.id) { mutableStateOf(false) }
     val player = remember(item.id) {
         ExoPlayer.Builder(context).build().apply {
             setMediaItem(MediaItem.fromUri(item.previewUrl))
@@ -504,18 +561,51 @@ private fun AutoplayPreview(item: TemplateItem) {
             playWhenReady = true
         }
     }
-    DisposableEffect(player) { onDispose { player.release() } }
-    AndroidView(
-        factory = { ctx ->
-            PlayerView(ctx).apply {
-                this.player = player
-                useController = false
-                resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                setBackgroundColor(android.graphics.Color.BLACK)
+    DisposableEffect(player) {
+        val listener = object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_READY) ready = true
             }
-        },
+        }
+        player.addListener(listener)
+        onDispose {
+            player.removeListener(listener)
+            player.release()
+        }
+    }
+    Box(
         modifier = Modifier
             .fillMaxWidth()
             .aspectRatio(3f / 4f)
-    )
+    ) {
+        AndroidView(
+            factory = { ctx ->
+                PlayerView(ctx).apply {
+                    this.player = player
+                    useController = false
+                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                    setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                }
+            },
+            modifier = Modifier.fillMaxSize()
+        )
+        if (!ready) {
+            // Loading di tengah kartu selagi preview disiapkan.
+            Box(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Mk.Ink.copy(alpha = 0.72f))
+                    .border(1.5.dp, Mk.Accent, RoundedCornerShape(999.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                CircularProgressIndicator(
+                    color = Mk.Accent,
+                    strokeWidth = 3.dp,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+        }
+    }
 }

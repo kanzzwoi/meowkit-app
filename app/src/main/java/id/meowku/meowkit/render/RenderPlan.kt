@@ -1,5 +1,6 @@
 package id.meowku.meowkit.render
 
+import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
@@ -330,3 +331,103 @@ fun audioWindowContains(samplePtsUs: Long, startUs: Long, durationUs: Long): Boo
 /** PTS output audio: posisi di file musik dikurangi titik mulai musik. */
 fun audioOutputPtsUs(samplePtsUs: Long, startUs: Long): Long =
     max(0L, samplePtsUs - startUs)
+
+/** Pilihan fps export yang didukung sheet export. */
+val EXPORT_FPS_OPTIONS = listOf(30, 60)
+
+/** Salin settings dengan fps baru (dibatasi ke pilihan yang didukung). */
+fun ExportSettings.withFps(fps: Int): ExportSettings =
+    copy(fps = if (fps in EXPORT_FPS_OPTIONS) fps else 30)
+
+/** Jumlah frame export untuk durasi + fps tertentu. */
+fun exportFrameCount(durationUs: Long, fps: Int): Int {
+    val safeFps = if (fps in EXPORT_FPS_OPTIONS) fps else 30
+    return max(1, ceil(durationUs.toDouble() * safeFps / 1_000_000.0).toInt())
+}
+
+/**
+ * Autoplay katalog hemat (v0.5): cover diam secara default. Preview hanya
+ * boleh jalan bila user sudah berhenti scroll/berdiam >= [idleMs] dan
+ * katalog aktif. Yang diputar hanya kartu paling terlihat, maks [maxPlayers].
+ */
+fun catalogAutoplayKeys(
+    visibleKeys: List<String>,
+    isScrolling: Boolean,
+    idleMs: Long,
+    isActive: Boolean,
+    maxPlayers: Int = 3,
+    requiredIdleMs: Long = 3_000L
+): Set<String> {
+    if (!isActive || isScrolling || idleMs < requiredIdleMs) return emptySet()
+    return visibleKeys.distinct().take(max(0, maxPlayers)).toSet()
+}
+
+/** Header katalog ringkas saat user sudah scroll melewati ambang. */
+fun catalogHeaderCollapsed(firstVisibleIndex: Int, firstVisibleOffsetPx: Int): Boolean =
+    firstVisibleIndex > 0 || firstVisibleOffsetPx > 24
+
+/**
+ * Keadaan akhir preview editor: berhenti di ujung, TIDAK loop.
+ * Return posisi yang harus ditampilkan; [ended] true bila sudah habis.
+ */
+data class PreviewEndState(val positionUs: Long, val ended: Boolean)
+
+fun previewPositionAt(startPosUs: Long, elapsedUs: Long, durationUs: Long): PreviewEndState {
+    val duration = max(1L, durationUs)
+    val pos = startPosUs + max(0L, elapsedUs)
+    return if (pos >= duration) PreviewEndState(duration, ended = true)
+    else PreviewEndState(max(0L, pos), ended = false)
+}
+
+/**
+ * Transform crop foto per slot.
+ * [scale] >= 1 zoom di atas cover-fit; [panX]/[panY] geseran pusat crop
+ * dalam satuan fraksi ukuran frame (-0.5..0.5, 0 = tengah).
+ */
+data class CropTransform(
+    val scale: Float = 1f,
+    val panX: Float = 0f,
+    val panY: Float = 0f
+) {
+    fun clamped(): CropTransform = CropTransform(
+        scale = scale.coerceIn(1f, 4f),
+        panX = panX.coerceIn(-0.5f, 0.5f),
+        panY = panY.coerceIn(-0.5f, 0.5f)
+    )
+}
+
+/**
+ * Rect sumber hasil crop untuk frame berasio [frameAspect] (w/h) dengan
+ * transform user. Basisnya cover-crop tengah, lalu zoom [CropTransform.scale]
+ * mengecilkan rect dan pan menggeser pusatnya, selalu di dalam gambar.
+ */
+fun cropRectForTransform(
+    srcWidth: Int,
+    srcHeight: Int,
+    frameAspect: Float,
+    transform: CropTransform
+): CropRect {
+    val sw = max(1, srcWidth)
+    val sh = max(1, srcHeight)
+    val t = transform.clamped()
+    val base = coverCropRect(sw, sh, frameAspect)
+    val w = max(1, (base.width / t.scale).roundToInt()).coerceAtMost(sw)
+    val h = max(1, (base.height / t.scale).roundToInt()).coerceAtMost(sh)
+    val centerX = base.left + base.width / 2f + t.panX * base.width
+    val centerY = base.top + base.height / 2f + t.panY * base.height
+    val left = (centerX - w / 2f).roundToInt().coerceIn(0, sw - w)
+    val top = (centerY - h / 2f).roundToInt().coerceIn(0, sh - h)
+    return CropRect(left, top, left + w, top + h)
+}
+
+/** Ukuran canvas editor yang pas rasio di dalam ruang tersedia (tanpa bar hitam). */
+fun fittedCanvasSize(
+    availableWidth: Float,
+    availableHeight: Float,
+    ratio: Float
+): Pair<Float, Float> {
+    val aw = max(1f, availableWidth)
+    val ah = max(1f, availableHeight)
+    val r = ratio.coerceIn(0.2f, 5f)
+    return if (aw / ah > r) (ah * r) to ah else aw to (aw / r)
+}

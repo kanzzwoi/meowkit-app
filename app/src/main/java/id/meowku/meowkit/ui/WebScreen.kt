@@ -70,7 +70,7 @@ private fun isBlockedDownloadName(fileName: String): Boolean =
 private fun isMeowkitHost(host: String?): Boolean =
     host != null && (host == MEOWKIT_HOST || host.endsWith(".$MEOWKIT_HOST"))
 
-const val APP_USER_AGENT_MARKER = "MeowkitApp/0.4.0"
+const val APP_USER_AGENT_MARKER = "MeowkitApp/0.5.0"
 
 /** Jembatan JS untuk unduhan blob: (hasil fitur downloader/HD di web). */
 class BlobDownloadBridge(private val context: Context) {

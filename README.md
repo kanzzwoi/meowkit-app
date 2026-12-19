@@ -1,15 +1,15 @@
 # Meowkit (Android)
 
-Aplikasi Android Meowkit v0.4.0 — Kotlin + Jetpack Compose, package `id.meowku.meowkit`.
+Aplikasi Android Meowkit v0.5.0 — Kotlin + Jetpack Compose, package `id.meowku.meowkit`.
 
-Unduh APK: lihat halaman **Releases** repo ini (`meowkit-v0.4.0.apk`), lalu install di HP.
+Unduh APK: lihat halaman **Releases** repo ini (`meowkit-v0.5.0.apk`), lalu install di HP.
 Kalau Android minta izin "install dari sumber tidak dikenal", izinkan untuk browser/file manager yang kamu pakai membuka APK-nya.
 Pengguna v0.2.1/v0.2.2 bisa langsung install menimpa; pengguna v0.2.0 (debug key) harus uninstall dulu.
 
 ## Isi aplikasi
 
 - **Tab Beranda** — WebView terkunci ke https://meowkit.zone.id (JavaScript + DOM storage aktif,
-  user-agent ditambah penanda `MeowkitApp/0.3.0`). Unduhan dari web disimpan ke folder
+  user-agent ditambah penanda `MeowkitApp/0.5.0`). Unduhan dari web disimpan ke folder
   **Download** HP, termasuk unduhan blob. Upload file dari galeri didukung.
   Tombol back mundur di WebView dulu, baru keluar aplikasi.
 - **Tab Template** — katalog template viral native dari API
@@ -19,17 +19,19 @@ Pengguna v0.2.1/v0.2.2 bisa langsung install menimpa; pengguna v0.2.0 (debug key
   dan filter Semua/CapCut/Alight Motion. Posisi scroll, filter, dan pencarian
   dipertahankan saat kembali dari detail/editor dan saat pindah tab.
 
-## Editor template (v0.4.0)
+## Editor template (v0.5.0)
 
 Ketuk template untuk detail + preview video, lalu **Pakai Template** membuka editor:
 
 - **Foto per kotak slot.** Ketuk kotak kosong untuk memilih 1 foto slot itu;
-  ketuk kotak terisi untuk mengganti atau menghapus foto slot itu saja.
-  "Pilih semua sekaligus" tersedia sebagai jalan pintas.
+  ketuk kotak terisi untuk Ganti, Crop (geser + cubit zoom di bingkai rasio
+  template), atau Hapus foto slot itu saja.
 - **Preview video dengan foto kamu.** Canvas besar memainkan animasi template
   dengan foto yang sudah diisi (slot kosong tampil sebagai penanda "Foto n"),
   lengkap dengan play/pause, scrubber/timeline, penanda waktu, dan musik
-  template yang ikut bunyi dan tersinkron sebisa mungkin saat play/pause/scrub.
+  template yang ikut bunyi, tersinkron saat play/pause/scrub, dan berhenti
+  di akhir durasi (tidak loop; pencet play untuk putar ulang dari awal).
+  Canvas pas rasio template, mis. 1:1 tampil persegi tanpa bar hitam.
   Preview dirender di resolusi lebih rendah demi kelancaran, tetapi komposisi
   dan efeknya sama dengan export karena memakai jalur render yang sama.
 - **Tata letak editor seperti templateviral/CapCut** (bar atas ✕ + judul +
@@ -37,7 +39,8 @@ Ketuk template untuk detail + preview video, lalu **Pakai Template** membuka edi
   bernomor dengan ikon pensil, satu layar) dengan desain neo-brutalism kuning
   khas Meowkit. Paragraf penjelasan panjang diringkas ke tombol Detail.
 - **Pilihan export** sebelum render: 540p hemat / 720p HD / 1080p Full HD
-  mengikuti rasio template, 30 fps, dengan perkiraan ukuran file. Default 720p.
+  mengikuti rasio template, pilihan 30/60 fps, dengan perkiraan ukuran file.
+  Default 720p 30 fps.
 - **Musik hasil export diperbaiki:** audio template selalu di-transcode ke
   AAC-LC (format mentah ADTS/HE-AACv2 bisa diterima muxer tapi bisu di
   pemutar), titik mulai di file musik (`src`) di-seek dan di-trim, titik
@@ -46,7 +49,7 @@ Ketuk template untuk detail + preview video, lalu **Pakai Template** membuka edi
   peringatan jujur di sheet export sebelum render.
 - **Sheet hasil export** melayang setelah selesai: info tersimpan di galeri
   Movies/Meowkit, tombol bagikan WhatsApp/Instagram/lainnya, Putar, Tutup.
-- **Katalog:** varian template yang sama beda ukuran memakai field resmi
+- **Varian ukuran:** template yang sama beda ukuran memakai field resmi
   `projects` dari API (mis. 1:1 dan 9:16); kartu berlabel "n ukuran",
   diketuk muncul pemilih ukuran dengan cover tiap opsi. Kartu yang terlihat
   memutar preview otomatis (muted, loop, maks 4 bersamaan) dan berhenti di
