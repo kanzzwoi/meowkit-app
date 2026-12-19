@@ -153,4 +153,49 @@ class RenderPlanTest {
         assertEquals("Shadow", prettyEffectName("com.alightcreative.internal.shadow"))
         assertTrue(prettyEffectName("com.alightcreative.effects.sesuatu9").isNotBlank())
     }
+
+    @Test
+    fun previewSizeIsSmallerThanExportButSameAspect() {
+        assertEquals(360 to 640, previewSize(1080, 1920))
+        assertEquals(360 to 360, previewSize(1080, 1080))
+        assertEquals(640 to 360, previewSize(1920, 1080))
+        // Tidak upscale template kecil.
+        assertEquals(360 to 640, previewSize(360, 640))
+    }
+
+    @Test
+    fun formatTimeLabels() {
+        assertEquals("0:00", formatTimeLabel(0.0))
+        assertEquals("0:07", formatTimeLabel(7.9))
+        assertEquals("1:05", formatTimeLabel(65.0))
+        assertEquals("0:00", formatTimeLabel(-3.0))
+    }
+
+    @Test
+    fun paramValueConstAndTrack() {
+        val const = ParamValue("vec2", 2, floatArrayOf(3f, 4f), null)
+        assertEquals(3f, const.at(10, null)[0], 0.001f)
+        assertEquals(4f, const.at(10, null)[1], 0.001f)
+
+        val tracks = floatArrayOf(0f, 0f, 1f, 2f, 3f, 4f, 5f, 6f)
+        val tracked = ParamValue("float", 1, null, TrackRef(offset = 2, stride = 1))
+        assertEquals(1f, tracked.scalarAt(0, tracks), 0.001f)
+        assertEquals(4f, tracked.scalarAt(3, tracks), 0.001f)
+        // Frame di luar buffer di-clamp, bukan crash.
+        assertEquals(6f, tracked.scalarAt(999, tracks), 0.001f)
+
+        val boolTrack = ParamValue("bool", 1, null, TrackRef(offset = 0, stride = 1))
+        assertEquals(false, boolTrack.boolAt(0, floatArrayOf(0f, 1f)))
+        assertEquals(true, boolTrack.boolAt(1, floatArrayOf(0f, 1f)))
+    }
+
+    @Test
+    fun paramComponentsByType() {
+        assertEquals(1, paramComponents("float"))
+        assertEquals(1, paramComponents("bool"))
+        assertEquals(1, paramComponents("int"))
+        assertEquals(2, paramComponents("vec2"))
+        assertEquals(4, paramComponents("vec4"))
+        assertEquals(16, paramComponents("mat4"))
+    }
 }
