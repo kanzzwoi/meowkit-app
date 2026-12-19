@@ -44,19 +44,99 @@ GE8320, kelancaran preview, kecepatan export, atau audio export.
 Itu hanya bisa dibuktikan di realme C25. Audio multi-track dan
 probe trek AAC diverifikasi terpisah dari file export.
 
-## Harness CapCut (v0.6.2)
+## Harness CapCut (v0.6.2, diperbarui v0.6.3 tahap 2)
 
 `capcut.py` merender frame draft CapCut dengan logika CapCutPlan
 (cover-fit, transform setengah canvas, render_index, keyframe,
-chroma/mask/blend, efek pendekatan) dan membandingkannya dengan
-frame preview pada timestamp sama untuk template
-166/267/202/22/9124/14. Cache job/preview/media di `cache-capcut/`
-(jobs/, preview/, media/<id>/), hasil contact sheet berlabel
-kiri=templateviral kanan=Meowkit di `results/capcut/`.
+chroma/mask/blend, efek pendekatan dengan pemetaan parameter yang
+sama persis dengan `capCutEffectParams` Kotlin) untuk SEMUA 21
+template CapCut katalog.
 
-Catatan jujur: preview CapCut memakai foto asli template, sedangkan
-slot draft berisi foto bawaan grup, jadi MAE absolut didominasi beda
-foto dan tidak sebanding dengan MAE AM. Yang dibuktikan harness ini:
-geometri/overlay/mask/watermark/outro sejajar (mis. outro 14 MAE
-1,14; chibi+teks overlay 166 dan diagonal mask 22 di posisi sama;
-cover-fit menang jauh atas contain), bukan kesetiaan piksel penuh.
+```bash
+python3 capcut.py --fetch   # unduh job/preview/media 21 template
+python3 capcut.py           # sheet + report.json/md di results/capcut/
+python3 capcut.py --audio   # simulasi mix audio + ffprobe/volumedetect
+```
+
+Metodologi foto (jujur): foto slot draft semua template CapCut adalah
+foto grup pengganti (`slots[].key` = `data/groups/...`), sedangkan
+preview memakai foto asli kreator, jadi foto yang sama tidak bisa
+didapat dan MAE absolut didominasi beda foto. Yang diukur: MAE
+wilayah non-foto (overlay/teks/latar yang sama di kedua sisi, dengan
+fraksi wilayahnya), tanda tangan efek (simetri, energi gradien),
+frame berdampingan kiri=templateviral kanan=Meowkit pada timestamp
+sama, dan audit parameter draft dari sensus 21 template. MAE
+non-foto pun masih mengandung beda grade/posisi overlay pendekatan,
+jadi bukan angka kesetiaan piksel.
+
+Perbaikan v0.6.3 tahap 2 dari bukti frame + sensus parameter:
+alias Inggris (Magnifying Glass, Screen Pulse, Ripple, Oblique
+Blur, Spinning Space, Smart Sharpen) yang sebelumnya jatuh
+unsupported; Ritme zoom dari waveform keyframe intensity+size
+(bukan sinus bebas); Ruang Berputar sudut di-clamp (rotate statis
+17,45/-20,91 di 254 terbukti bersih di referensi, sebelumnya
+menghancurkan frame jadi pusaran); Peregangan distortion negatif
+besar (267: -6..-20) = bersih, bukan diseret |distortion|;
+Pantulan lipat cermin di sumbu shift bergetar sebesar range;
+Kabur Miring arah dari rotate; Guncang amplitudo dari intensity;
+Riak fase dari speed; Kaca radius dari size; Lensa dari range;
+Kabur Krom/Color Glitch pisah kanal RGB. Kelas tak tertiru
+(Border Elektrik/Electro Border, Astral, Kilauan/Sparkle, Gempa
+Matahari, Bayangan cahaya, Bermain pendulum, Pemutar 3, LUT/HSL/
+kurva warna/color wheels, font asli, overlay compound) dilabeli
+per template di laporan dan di Detail aplikasi.
+
+Batas harness: animasi masuk/keluar + transisi Kotlin tidak
+dicerminkan penuh di harness (fade bisa beda), shader GL di HP
+(PowerVR GE8320), kelancaran preview, dan kecepatan export hanya
+bisa dibuktikan di realme C25 user. Audio: simulasi mix segmen
+(mirror mergeCapCutAudio) + encode AAC + ffprobe/volumedetect;
+export asli di HP tetap perlu dites user.
+
+## Kelas layer v0.6.3 (preset v063)
+
+`--preset v063` = v060 + kelas yang hilang dari sensus 479 template:
+sdf outline per-frame (`files[frameFile[rel]]`, box statis/track,
+fill alpha signed-distance, stroke pita di tepi), poly contours
+(base/count/closed, titik statis/track), copies (24 float/copy:
+mat4 + alpha + warna), clips (anak di dalam bentuk induk, di atas
+efek induk), blend fallback shader untuk mode tanpa blendShader
+asli, dan warna fill/stroke, ukuran stroke, radius, z yang bisa
+track. Drawing katalog semuanya `empty:true` (tidak menggambar apa
+pun). `held` embed adalah metadata rect terlihat: menafsirkannya
+sebagai crop UV/quad membuat MAE template 59 naik 6,5 -> 39,8,
+jadi tetap diabaikan; embed raksasa dibatasi 4096px di aplikasi.
+
+Bukti frame (19 Des 2026, kiri referensi kanan simulasi):
+59 t=5,0 MAE 4,97 -> 4,26 dan t=5,5 4,98 -> 3,75 (garis diagonal
+sdf tampil), 1811 t=16,3 35,44 -> 25,55 (teks clips tampil),
+590 t=2,0 4,38 -> 3,72 (jejak copies teks), 141 t=10,5 2,68 ->
+2,26 (sdf fill), blend darken fallback tanpa blendShader template 1
+MAE 4,83 sama dengan blendShader asli (normal: 5,42). Gradient
+orientasi lama benar (flip: MAE 4,83 -> 16,51 di template 1).
+
+## Harness penuh v0.6.3 (19 Des 2026 malam)
+
+Fetch awal timeout 900 dtk di tengah (14/22 masuk), dilanjutkan paralel
+per template: akhirnya 295 + 20 sampel + 59 = 22 template semua terukur,
+termasuk 9100 yang preview-nya kini berhasil diambil. Aset video
+103/7733 gagal diunduh (nama file berkurung/spasi; kelas
+video-asset-poster memang dilabeli belum dirender). Preset v060
+(baseline) vs v063, MAE rata-rata per template:
+
+- 295: 6,62 -> 6,62 (sama persis angka historis v0.6.0).
+- 20 sampel: 16,72 -> 16,71. Angka historis v0.6.0 15,44 tidak
+  ter-reproduksi pada re-run baseline hari ini (preview/renderer
+  bersama sudah berubah sejak itu); yang sah dibandingkan adalah
+  pasangan re-run yang sama.
+- 59 (fixture garis sdf): 6,77 -> 6,26; t=5,0 4,97 -> 4,26,
+  t=5,5 4,98 -> 3,75, t=6,2 4,60 -> 3,46.
+- 194 membaik 16,29 -> 15,78 (sdf/poly tampil). 338 naik
+  9,67 -> 10,11 (poly kini dirender; selisih terbesar t=12,458
+  8,32 -> 10,15, frame berdampingan nyaris identik secara visual,
+  diduga beda grade/alpha poly). 292/353 naik 0,01. Sisanya identik:
+  kelas v063 memang jarang muncul di sampel ini, perbaikan
+  terkonsentrasi di fixture kelasnya (59/141/590/1811/1).
+- Unsupported tersisa di 22 template: hanya video-asset-poster
+  (340, 260, 611, 103, 7733, 194). `held` tidak lagi dilabeli
+  unsupported karena terbukti metadata yang benar diabaikan.

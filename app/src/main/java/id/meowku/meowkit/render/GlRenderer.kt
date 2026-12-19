@@ -73,6 +73,11 @@ class GlEngine(
     private var blitProgram = 0
     private var quadProgram = 0
     private var screenProgram = 0
+    private var tintProgram = 0
+    private var clipProgram = 0
+    private var blendProgram = 0
+    // Cache bitmap alpha SDF: kunci file|mode|stroke|aa.
+    private val sdfAlphaCache = mutableMapOf<String, Bitmap>()
 
     private val pool = mutableMapOf<Long, MutableList<RenderTarget>>()
     private val contentBitmaps = mutableMapOf<Long, Bitmap>()
@@ -118,6 +123,9 @@ class GlEngine(
         blitProgram = buildProgram(VS_FULL, FS_BLIT)
         quadProgram = buildProgram(VS_QUAD, FS_BLIT)
         screenProgram = buildProgram(VS_SCREEN, FS_BLIT)
+        tintProgram = buildProgram(VS_FULL, FS_TINT)
+        clipProgram = buildProgram(VS_FULL, FS_CLIP)
+        blendProgram = buildProgram(VS_FULL, FS_BLEND)
     }
 
     fun makeCurrentPbuffer() {
@@ -192,6 +200,8 @@ class GlEngine(
         contentBitmaps.clear()
         for ((_, bmp) in croppedCache) if (!bmp.isRecycled) bmp.recycle()
         croppedCache.clear()
+        for ((_, bmp) in sdfAlphaCache) if (!bmp.isRecycled) bmp.recycle()
+        sdfAlphaCache.clear()
     }
 
     // ------------------------------------------------------------ target pool
@@ -275,7 +285,7 @@ class GlEngine(
         clearTarget(comp, scene.bgColor)
         val pixelScale = outWidth.toFloat() / max(1, scene.width).toFloat()
 
-        val sorted = scene.layers.sortedBy { it.orderKey }
+        val sorted = scene.layers.sortedBy { it.orderKeyAt(frame, tracks) }
         for (layer in sorted) {
             val active = frame >= layer.start &&
                 (layer.stop <= layer.start || frame < layer.stop)
@@ -289,11 +299,23 @@ class GlEngine(
                 outWidth, outHeight, photos, assetBitmaps, tracks
             ) ?: continue
 
+            // Mask clips = alpha bentuk induk sebelum efek (efek glass
+            // fill=0 mengganti isi dengan refraksi comp; teks clips di
+            // template 1811 harus tetap tampil di atasnya).
+            val clipMask = if (layer.clips.isNotEmpty()) copyTarget(content) else null
             for (effect in layer.effects) {
                 content = applyEffect(
                     effect, content, comp, layer, relFrame, tracks,
                     od, backingW, backingH, pixelScale, outWidth, outHeight
                 )
+            }
+            if (clipMask != null) {
+                content = applyClips(
+                    layer, content, clipMask, relFrame, scene, od,
+                    backingW, backingH, outWidth, outHeight, photos,
+                    assetBitmaps, tracks, pixelScale
+                )
+                releaseTarget(clipMask)
             }
 
             comp = compositeLayer(
@@ -318,16 +340,187 @@ class GlEngine(
         assetBitmaps: Map<String, Bitmap>,
         tracks: FloatArray?
     ): RenderTarget? {
+        if (layer.copies != null) {
+            return renderCopies(
+                layer, relFrame, scene, od, backingW, backingH,
+                outWidth, outHeight, photos, assetBitmaps, tracks
+            )
+        }
+        return renderContentAffine(
+            layer, relFrame, scene, od, backingW, backingH,
+            outWidth, outHeight, photos, assetBitmaps, tracks,
+            layer.matrixAt(relFrame, tracks)
+        )
+    }
+
+    /**
+     * Copies: isi layer digambar count kali dengan matriks+alpha+warna
+     * per copy, digabung, lalu efek layer sekali (di renderScene).
+     */
+    private fun renderCopies(
+        layer: AmLayer,
+        relFrame: Int,
+        scene: AmScene,
+        od: Float,
+        backingW: Int,
+        backingH: Int,
+        outWidth: Int,
+        outHeight: Int,
+        photos: List<Bitmap>,
+        assetBitmaps: Map<String, Bitmap>,
+        tracks: FloatArray?
+    ): RenderTarget? {
+        val copies = layer.copies ?: return null
+        val data = copies.dataAt(relFrame, tracks)
+        val merged = acquire(backingW, backingH)
+        clearTarget(merged, android.graphics.Color.TRANSPARENT)
+        if (data == null) return merged
+        val baseAffine = layer.matrixAt(relFrame, tracks)
+        // Layer yang sama tanpa copies untuk isi per copy.
+        val subLayer = layer.withoutCopies()
+        for (i in 0 until copies.count) {
+            val offset = i * 24
+            if (offset + 24 > data.size) break
+            val alpha = copyAlpha(data, offset)
+            if (alpha <= 0.001f) continue
+            val affine = composeAffine(
+                baseAffine,
+                copyAffine(
+                    layer.layerWidthAt(relFrame, tracks),
+                    layer.layerHeightAt(relFrame, tracks), data, offset
+                )
+            )
+            val sub = renderContentAffine(
+                subLayer, relFrame, scene, od, backingW, backingH,
+                outWidth, outHeight, photos, assetBitmaps, tracks, affine
+            ) ?: continue
+            bindTarget(merged)
+            GLES20.glEnable(GLES20.GL_BLEND)
+            GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+            drawTint(
+                sub, alpha,
+                data[offset + 20], data[offset + 21], data[offset + 22]
+            )
+            GLES20.glDisable(GLES20.GL_BLEND)
+            releaseTarget(sub)
+        }
+        return merged
+    }
+
+    /** Blit dengan tint RGB + alpha (warna copy). */
+    private fun drawTint(source: RenderTarget, alpha: Float, r: Float, g: Float, b: Float) {
+        GLES20.glUseProgram(tintProgram)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, source.tex)
+        GLES20.glGetUniformLocation(tintProgram, "uTexture")
+            .takeIf { it >= 0 }?.let { GLES20.glUniform1i(it, 0) }
+        GLES20.glGetUniformLocation(tintProgram, "uTint")
+            .takeIf { it >= 0 }?.let {
+                GLES20.glUniform4f(
+                    it,
+                    r.coerceIn(0f, 1f), g.coerceIn(0f, 1f),
+                    b.coerceIn(0f, 1f), alpha.coerceIn(0f, 1f)
+                )
+            }
+        drawFullscreenQuad(tintProgram)
+    }
+
+    /**
+     * Clips: layer anak digambar di dalam bentuk induk (alpha induk =
+     * mask), di atas hasil efek induk, sebelum composite ke comp.
+     */
+    private fun applyClips(
+        layer: AmLayer,
+        content: RenderTarget,
+        mask: RenderTarget,
+        relFrame: Int,
+        scene: AmScene,
+        od: Float,
+        backingW: Int,
+        backingH: Int,
+        outWidth: Int,
+        outHeight: Int,
+        photos: List<Bitmap>,
+        assetBitmaps: Map<String, Bitmap>,
+        tracks: FloatArray?,
+        pixelScale: Float
+    ): RenderTarget {
+        var result = content
+        for (clip in layer.clips) {
+            val active = relFrame >= clip.start &&
+                (clip.stop <= clip.start || relFrame < clip.stop)
+            if (!active) continue
+            val clipRel = relFrame - clip.start
+            val opacity = clip.opacityAt(clipRel, tracks)
+            if (opacity <= 0.001f) continue
+            var sub = renderLayerContent(
+                clip, clipRel, scene, od, backingW, backingH,
+                outWidth, outHeight, photos, assetBitmaps, tracks
+            ) ?: continue
+            for (effect in clip.effects) {
+                sub = applyEffect(
+                    effect, sub, result, clip, clipRel, tracks,
+                    od, backingW, backingH, pixelScale, outWidth, outHeight
+                )
+            }
+            // Potong isi anak dengan alpha bentuk induk.
+            val clipped = acquire(backingW, backingH)
+            bindTarget(clipped)
+            GLES20.glDisable(GLES20.GL_BLEND)
+            GLES20.glUseProgram(clipProgram)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, sub.tex)
+            GLES20.glGetUniformLocation(clipProgram, "uSrc")
+                .takeIf { it >= 0 }?.let { GLES20.glUniform1i(it, 0) }
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mask.tex)
+            GLES20.glGetUniformLocation(clipProgram, "uMask")
+                .takeIf { it >= 0 }?.let { GLES20.glUniform1i(it, 1) }
+            drawFullscreenQuad(clipProgram)
+            releaseTarget(sub)
+            result = compositeLayer(
+                clipped, result, clip, clipRel, tracks,
+                od, backingW, backingH, pixelScale, outWidth, outHeight, opacity
+            )
+            releaseTarget(clipped)
+        }
+        return result
+    }
+
+    private fun renderContentAffine(
+        layer: AmLayer,
+        relFrame: Int,
+        scene: AmScene,
+        od: Float,
+        backingW: Int,
+        backingH: Int,
+        outWidth: Int,
+        outHeight: Int,
+        photos: List<Bitmap>,
+        assetBitmaps: Map<String, Bitmap>,
+        tracks: FloatArray?,
+        affine: Affine
+    ): RenderTarget? {
         val target = acquire(backingW, backingH)
         clearTarget(target, android.graphics.Color.TRANSPARENT)
-        val affine = layer.matrixAt(relFrame, tracks)
 
         if (layer.kind == LayerKind.EMBED) {
             val embed = layer.embedScene ?: run {
                 releaseTarget(target)
                 return null
             }
-            val scale = outWidth.toFloat() / max(1, scene.width).toFloat()
+            var scale = outWidth.toFloat() / max(1, scene.width).toFloat()
+            // Embed raksasa (mis. 1080x27593 mask template 59) tidak
+            // boleh melebihi batas tekstur GL: perkecil proporsional,
+            // geometri quad tidak berubah.
+            val maxChild = 4096f
+            if (embed.width * scale > maxChild || embed.height * scale > maxChild) {
+                scale = minOf(
+                    scale,
+                    maxChild / max(1, embed.width),
+                    maxChild / max(1, embed.height)
+                )
+            }
             val childW = max(64, (embed.width * scale).roundToInt())
             val childH = max(64, (embed.height * scale).roundToInt())
             val childFrame = relFrame
@@ -424,7 +617,18 @@ class GlEngine(
             // program blok digambar pas ke box layer; program strip
             // per-huruf (parts) dipotong per tile lalu ditaruh ke rect
             // masing-masing di layer (template 295/357/59).
-            val glyphBitmap = liveText?.programBitmap(spec.programKey, spec.fillColor)
+            val animatedFill = spec.fillColorPv?.track != null
+            val glyphBitmap = liveText?.programBitmap(
+                spec.programKey,
+                if (animatedFill) android.graphics.Color.WHITE
+                else spec.fillColorAt(relFrame, tracks)
+            )
+            if (animatedFill && glyphBitmap != null) {
+                paint.colorFilter = android.graphics.PorterDuffColorFilter(
+                    spec.fillColorAt(relFrame, tracks),
+                    android.graphics.PorterDuff.Mode.SRC_IN
+                )
+            }
             if (glyphBitmap != null && spec.parts.isNotEmpty()) {
                 paint.style = Paint.Style.FILL
                 for (part in spec.parts) {
@@ -457,6 +661,11 @@ class GlEngine(
                                 (fc[1] * 255).toInt().coerceIn(0, 255),
                                 (fc[2] * 255).toInt().coerceIn(0, 255)
                             ),
+                            android.graphics.PorterDuff.Mode.SRC_IN
+                        )
+                    } else if (animatedFill) {
+                        android.graphics.PorterDuffColorFilter(
+                            spec.fillColorAt(relFrame, tracks),
                             android.graphics.PorterDuff.Mode.SRC_IN
                         )
                     } else null
@@ -515,6 +724,7 @@ class GlEngine(
             } else {
                 drawTextLayer(canvas, spec)
             }
+            paint.colorFilter = null
             canvas.restore()
             return
         }
@@ -534,10 +744,13 @@ class GlEngine(
                 )
                 canvas.save()
                 canvas.concat(canvasMatrix)
-                shapePath(layer, bw, bh)
+                shapePath(layer, bw, bh, relFrame, tracks)
                 canvas.clipPath(path)
                 canvas.drawBitmap(bitmap, 0f, 0f, paint)
-                drawStrokeIfAny(canvas, layer, bw)
+                if (layer.shape == "sdf") {
+                    drawSdfMask(canvas, layer, assetBitmaps, relFrame, tracks, bw, bh)
+                }
+                drawStrokeIfAny(canvas, layer, bw, relFrame, tracks)
                 canvas.restore()
             }
             FillKind.COLOR, FillKind.GRADIENT, FillKind.NONE -> {
@@ -550,7 +763,12 @@ class GlEngine(
                 )
                 canvas.save()
                 canvas.concat(canvasMatrix)
-                shapePath(layer, 1f, 1f)
+                if (layer.shape == "sdf") {
+                    drawSdfLayer(canvas, layer, assetBitmaps, relFrame, tracks)
+                    canvas.restore()
+                    return
+                }
+                shapePath(layer, 1f, 1f, relFrame, tracks)
                 if (layer.fill != FillKind.NONE) {
                     paint.style = Paint.Style.FILL
                     val gradient = layer.gradient
@@ -580,15 +798,12 @@ class GlEngine(
                         }
                     } else {
                         paint.shader = null
-                        paint.color = layer.fillColor
+                        paint.color = layer.fillColorAt(relFrame, tracks)
                     }
                     canvas.drawPath(path, paint)
                     paint.shader = null
-                    if (layer.shape == "sdf") {
-                        drawSdfMask(canvas, layer, assetBitmaps)
-                    }
                 }
-                drawStrokeIfAny(canvas, layer, 1f)
+                drawStrokeIfAny(canvas, layer, 1f, relFrame, tracks)
                 canvas.restore()
             }
         }
@@ -703,32 +918,54 @@ class GlEngine(
         return cropped
     }
 
-    private fun shapePath(layer: AmLayer, w: Float, h: Float) {
+    private fun shapePath(
+        layer: AmLayer,
+        w: Float,
+        h: Float,
+        relFrame: Int = 0,
+        tracks: FloatArray? = null
+    ) {
         path.reset()
+        path.fillType = Path.FillType.WINDING
         when (layer.shape) {
             "poly" -> {
                 // Titik piksel layer berpusat di 0, y ke atas ->
-                // fraksi layer top-origin.
-                val pts = layer.polyPoints
-                val lw = if (layer.layerWidth > 0f) layer.layerWidth else 1f
-                val lh = if (layer.layerHeight > 0f) layer.layerHeight else lw
-                if (pts != null && pts.size >= 6) {
-                    var i = 0
-                    while (i + 1 < pts.size) {
-                        val x = (pts[i] / lw + 0.5f) * w
-                        val y = (0.5f - pts[i + 1] / lh) * h
+                // fraksi layer top-origin. Kontur menentukan titik sah
+                // (points bisa ber-padding (0,0)) dan tertutup/terbuka;
+                // titik bisa animasi per frame lewat track.
+                val pts = polyPointsAt(
+                    layer.polyPoints, layer.polyPointsTrack, relFrame, tracks
+                )
+                val lw = layer.layerWidthAt(relFrame, tracks)
+                    .takeIf { it > 0f } ?: 1f
+                val lh = layer.layerHeightAt(relFrame, tracks)
+                    .takeIf { it > 0f } ?: lw
+                val contours = layer.polyContours.ifEmpty {
+                    listOf(PolyContour(0, pts.size / 2, true, 0))
+                }
+                var drew = false
+                path.fillType = Path.FillType.EVEN_ODD
+                for (contour in contours) {
+                    for (i in 0 until contour.count) {
+                        val idx = (contour.base + i) * 2
+                        if (idx + 1 >= pts.size) break
+                        val x = (pts[idx] / lw + 0.5f) * w
+                        val y = (0.5f - pts[idx + 1] / lh) * h
                         if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
-                        i += 2
+                        drew = true
                     }
-                    path.close()
-                } else {
+                    if (contour.closed) path.close()
+                }
+                if (!drew) {
                     path.addRect(RectF(0f, 0f, w, h), Path.Direction.CW)
                 }
             }
             ".circle" -> path.addOval(RectF(0f, 0f, w, h), Path.Direction.CW)
             ".roundrect" -> {
-                val radiusUnit = if (layer.layerWidth > 0f) {
-                    (layer.radius / layer.layerWidth).coerceIn(0f, 0.5f)
+                val layerW = layer.layerWidthAt(relFrame, tracks)
+                val radiusUnit = if (layerW > 0f) {
+                    (layer.radiusAt(relFrame, tracks) / layerW)
+                        .coerceIn(0f, 0.5f)
                 } else {
                     0.05f
                 }
@@ -741,45 +978,191 @@ class GlEngine(
     }
 
     /**
-     * Shape SDF: isi yang baru digambar dipotong alpha outline bawaan
-     * template (box = rect outline dalam piksel layer berpusat).
+     * Shape SDF: outline grayscale = signed distance (128 di tepi,
+     * <128 di dalam, jangkauan reach piksel layer). Fill = alpha di
+     * dalam tepi, stroke = pita selebar strokeSize di sekitar tepi —
+     * garis diagonal template 59 adalah stroke outline ini, bukan
+     * tepi kotak layer. File/box bisa per frame (frameFile + box track).
+     * Koordinat canvas = fraksi layer (0..1).
      */
+    private fun drawSdfLayer(
+        canvas: Canvas,
+        layer: AmLayer,
+        assetBitmaps: Map<String, Bitmap>,
+        relFrame: Int,
+        tracks: FloatArray?
+    ) {
+        val file = layer.sdfFileAt(relFrame) ?: return
+        val outline = assetBitmaps[file] ?: return
+        val box = layer.sdfBoxAt(relFrame, tracks) ?: return
+        if (box.size < 4 || box[2] <= 0f || box[3] <= 0f) return
+        if (kotlin.math.abs(box[0]) > 1e6f) return // frame outline kosong
+        val lw = layer.layerWidthAt(relFrame, tracks).takeIf { it > 0f } ?: 1f
+        val lh = layer.layerHeightAt(relFrame, tracks).takeIf { it > 0f } ?: lw
+        val dest = RectF(
+            box[0] / lw + 0.5f,
+            0.5f - (box[1] + box[3]) / lh,
+            (box[0] + box[2]) / lw + 0.5f,
+            0.5f - box[1] / lh
+        )
+        val aa = max(
+            max(box[2] / max(1, outline.width), box[3] / max(1, outline.height)),
+            0.5f
+        )
+        paint.style = Paint.Style.FILL
+        paint.alpha = 255
+        if (layer.fill == FillKind.GRADIENT && layer.gradient != null) {
+            val gradient = layer.gradient
+            paint.shader = LinearGradient(
+                gradient.startX, gradient.startY, gradient.endX, gradient.endY,
+                gradient.startColor, gradient.endColor, Shader.TileMode.CLAMP
+            )
+            paint.colorFilter = null
+            canvas.drawRect(dest, paint)
+            paint.shader = null
+            drawSdfAlphaMask(canvas, file, outline, layer, dest, aa, 0f)
+        } else if (layer.fill == FillKind.COLOR) {
+            val alphaBmp = sdfAlphaBitmap(file, outline, layer.sdfReach, aa, 0f)
+            paint.colorFilter = android.graphics.PorterDuffColorFilter(
+                layer.fillColorAt(relFrame, tracks),
+                android.graphics.PorterDuff.Mode.SRC_IN
+            )
+            canvas.drawBitmap(alphaBmp, null, dest, paint)
+            paint.colorFilter = null
+        }
+        val strokeSize = layer.strokeSizeAt(relFrame, tracks)
+        if (strokeSize > 0f) {
+            val alphaBmp = sdfAlphaBitmap(
+                file, outline, layer.sdfReach, aa, strokeSize
+            )
+            paint.colorFilter = android.graphics.PorterDuffColorFilter(
+                layer.strokeColorAt(relFrame, tracks),
+                android.graphics.PorterDuff.Mode.SRC_IN
+            )
+            canvas.drawBitmap(alphaBmp, null, dest, paint)
+            paint.colorFilter = null
+        }
+    }
+
+    /** Potong isi yang baru digambar dengan alpha fill SDF (media). */
     private fun drawSdfMask(
         canvas: Canvas,
         layer: AmLayer,
-        assetBitmaps: Map<String, Bitmap>
+        assetBitmaps: Map<String, Bitmap>,
+        relFrame: Int,
+        tracks: FloatArray?,
+        localW: Float,
+        localH: Float
     ) {
-        val outline = layer.sdfFile?.let { assetBitmaps[it] } ?: return
-        val box = layer.sdfBox ?: return
-        val lw = if (layer.layerWidth > 0f) layer.layerWidth else 1f
-        val lh = if (layer.layerHeight > 0f) layer.layerHeight else lw
-        val left = box[0] / lw + 0.5f
-        val right = (box[0] + box[2]) / lw + 0.5f
-        val top = 0.5f - (box[1] + box[3]) / lh
-        val bottom = 0.5f - box[1] / lh
+        val file = layer.sdfFileAt(relFrame) ?: return
+        val outline = assetBitmaps[file] ?: return
+        val box = layer.sdfBoxAt(relFrame, tracks) ?: return
+        if (box.size < 4 || box[2] <= 0f || box[3] <= 0f) return
+        val lw = layer.layerWidthAt(relFrame, tracks).takeIf { it > 0f } ?: 1f
+        val lh = layer.layerHeightAt(relFrame, tracks).takeIf { it > 0f } ?: lw
+        val dest = RectF(
+            (box[0] / lw + 0.5f) * localW,
+            (0.5f - (box[1] + box[3]) / lh) * localH,
+            ((box[0] + box[2]) / lw + 0.5f) * localW,
+            (0.5f - box[1] / lh) * localH
+        )
+        val aa = max(
+            max(box[2] / max(1, outline.width), box[3] / max(1, outline.height)),
+            0.5f
+        )
+        drawSdfAlphaMask(canvas, file, outline, layer, dest, aa, 0f)
+    }
+
+    private fun drawSdfAlphaMask(
+        canvas: Canvas,
+        file: String,
+        outline: Bitmap,
+        layer: AmLayer,
+        dest: RectF,
+        aa: Float,
+        strokeSize: Float
+    ) {
+        val alphaBmp = sdfAlphaBitmap(file, outline, layer.sdfReach, aa, strokeSize)
         paint.style = Paint.Style.FILL
         paint.shader = null
+        paint.colorFilter = null
         paint.color = android.graphics.Color.WHITE
         paint.xfermode = android.graphics.PorterDuffXfermode(
             android.graphics.PorterDuff.Mode.DST_IN
         )
-        canvas.drawBitmap(
-            outline, null, RectF(left, top, right, bottom), paint
-        )
+        canvas.drawBitmap(alphaBmp, null, dest, paint)
         paint.xfermode = null
     }
 
-    private fun drawStrokeIfAny(canvas: Canvas, layer: AmLayer, localWidth: Float) {
-        if (layer.strokeSize <= 0f || layer.strokeColor == 0) return
-        val widthUnit = if (layer.layerWidth > 0f) {
-            layer.strokeSize / layer.layerWidth
+    /**
+     * Bitmap putih ber-alpha hasil konversi grayscale SDF.
+     * [strokeSize] 0 = alpha fill, >0 = alpha pita stroke.
+     */
+    private fun sdfAlphaBitmap(
+        file: String,
+        outline: Bitmap,
+        reach: Float,
+        aa: Float,
+        strokeSize: Float
+    ): Bitmap {
+        val key = "$file|$reach|${(aa * 4).roundToInt()}|$strokeSize"
+        sdfAlphaCache[key]?.let { if (!it.isRecycled) return it }
+        val w = outline.width
+        val h = outline.height
+        val src = IntArray(w * h)
+        outline.getPixels(src, 0, w, 0, 0, w, h)
+        val out = IntArray(w * h)
+        for (i in src.indices) {
+            val gray = android.graphics.Color.red(src[i])
+            val dist = sdfDist(gray, reach)
+            val alpha = if (strokeSize > 0f) {
+                sdfStrokeAlpha(dist, strokeSize, aa)
+            } else {
+                sdfFillAlpha(dist, aa)
+            }
+            out[i] = android.graphics.Color.argb(
+                (alpha * 255).roundToInt().coerceIn(0, 255), 255, 255, 255
+            )
+        }
+        val bmp = Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
+        if (sdfAlphaCache.size > 256) {
+            for ((_, old) in sdfAlphaCache) if (!old.isRecycled) old.recycle()
+            sdfAlphaCache.clear()
+        }
+        sdfAlphaCache[key] = bmp
+        return bmp
+    }
+
+    private fun drawStrokeIfAny(
+        canvas: Canvas,
+        layer: AmLayer,
+        localWidth: Float,
+        relFrame: Int = 0,
+        tracks: FloatArray? = null
+    ) {
+        val strokeSize = layer.strokeSizeAt(relFrame, tracks)
+        val strokeColor = layer.strokeColorAt(relFrame, tracks)
+        if (strokeSize <= 0f || strokeColor == 0) return
+        val layerW = layer.layerWidthAt(relFrame, tracks)
+        val widthUnit = if (layerW > 0f) {
+            strokeSize / layerW
         } else {
             0.01f
         }
         paint.style = Paint.Style.STROKE
         paint.shader = null
-        paint.color = layer.strokeColor
+        paint.color = strokeColor
         paint.strokeWidth = max(0.001f, widthUnit * localWidth)
+        paint.strokeCap = when (layer.strokeCap.lowercase()) {
+            "square" -> Paint.Cap.SQUARE
+            "butt" -> Paint.Cap.BUTT
+            else -> Paint.Cap.ROUND
+        }
+        paint.strokeJoin = when (layer.strokeJoin.lowercase()) {
+            "bevel" -> Paint.Join.BEVEL
+            "miter" -> Paint.Join.MITER
+            else -> Paint.Join.ROUND
+        }
         canvas.drawPath(path, paint)
         paint.style = Paint.Style.FILL
     }
@@ -1048,6 +1431,31 @@ class GlEngine(
                 releaseTarget(comp)
                 return out
             }
+        }
+
+        // Mode blend tanpa blendShader asli (atau shadernya gagal):
+        // shader composite kita, bukan diam-diam normal.
+        val blendMode = blendModeOf(layer.blending)
+        if (!blendMode.usesGlBlendFunc()) {
+            val out = acquire(backingW, backingH)
+            bindTarget(out)
+            GLES20.glDisable(GLES20.GL_BLEND)
+            GLES20.glUseProgram(blendProgram)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, content.tex)
+            GLES20.glGetUniformLocation(blendProgram, "uSrc")
+                .takeIf { it >= 0 }?.let { GLES20.glUniform1i(it, 0) }
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, comp.tex)
+            GLES20.glGetUniformLocation(blendProgram, "uDst")
+                .takeIf { it >= 0 }?.let { GLES20.glUniform1i(it, 1) }
+            GLES20.glGetUniformLocation(blendProgram, "uMode")
+                .takeIf { it >= 0 }?.let { GLES20.glUniform1i(it, blendMode.ordinal) }
+            GLES20.glGetUniformLocation(blendProgram, "uOpacity")
+                .takeIf { it >= 0 }?.let { GLES20.glUniform1f(it, opacity) }
+            drawFullscreenQuad(blendProgram)
+            releaseTarget(comp)
+            return out
         }
 
         bindTarget(comp)
@@ -1358,50 +1766,11 @@ class GlEngine(
         if (canvasLoc >= 0) GLES20.glDisableVertexAttribArray(canvasLoc)
     }
 
-    /** Parameter shader pendekatan dari parameter efek CapCut. */
-    private fun ccEffectParams(effect: CcEffect, timeUs: Long): FloatArray {
-        fun p(name: String, default: Float): Float =
-            effect.paramAt(name, timeUs, default)
-        return when (effect.kind) {
-            CcEffectKind.MIRROR_GHOST -> floatArrayOf(
-                p("effects_adjust_horizontal_shift", 0.5f),
-                p("effects_adjust_vertical_shift", 0.5f),
-                0.28f, 0f
-            )
-            CcEffectKind.RADIAL -> floatArrayOf(
-                p("effects_adjust_horizontal_shift", 0.5f),
-                p("effects_adjust_vertical_shift", 0.5f),
-                p("effects_adjust_intensity", 0f),
-                max(0.2f, p("effects_adjust_size", 1f))
-            )
-            CcEffectKind.PIXEL_STRETCH -> floatArrayOf(
-                p("effects_adjust_horizontal_shift", 0f),
-                p("effects_adjust_vertical_shift", 0f),
-                min(0.8f, abs(p("effects_adjust_distortion", 0f)) * 0.14f),
-                p("effects_adjust_rotate", 0f)
-            )
-            CcEffectKind.BLUR_DIR -> floatArrayOf(
-                abs(p("effects_adjust_blur", 0.3f)), 0f, 0f, 0f
-            )
-            CcEffectKind.SWIRL -> floatArrayOf(
-                p("effects_adjust_rotate", 0.5f),
-                p("effects_adjust_distortion", 0f), 0f, 0f
-            )
-            CcEffectKind.RIPPLE -> floatArrayOf(
-                min(
-                    1f,
-                    abs(p("effects_adjust_intensity", 0f)) * 3f +
-                        abs(p("effects_adjust_distortion", 0f))
-                ),
-                p("effects_adjust_speed", 0f), 0f, 0f
-            )
-            CcEffectKind.SHARPEN -> floatArrayOf(
-                p("effects_adjust_sharpen", 0.3f), 0f, 0f, 0f
-            )
-            else -> floatArrayOf(0f, 0f, 0f, 0f)
-        }
-    }
-
+    /**
+     * Parameter shader pendekatan: pemetaan tunggal di
+     * [capCutEffectParams] supaya preview, export, harness, dan unit
+     * test memakai rumus yang sama.
+     */
     private fun ccApplyEffect(
         input: RenderTarget,
         effect: CcEffect,
@@ -1409,12 +1778,26 @@ class GlEngine(
         timeS: Float
     ): RenderTarget {
         val kind = effect.kind ?: return input
-        if (kind == CcEffectKind.SWIRL &&
-            abs(effect.paramAt("effects_adjust_distortion", timeUs, 0f)) < 0.01f
-        ) {
-            return input
+        val params = capCutEffectParams(effect, timeUs)
+        // Efek yang parameternya nol adalah identitas: lewati pass
+        // supaya tidak menambah blur/ghost yang tidak ada di draft.
+        val identity = when (kind) {
+            CcEffectKind.SWIRL, CcEffectKind.RIPPLE,
+            CcEffectKind.PIXEL_STRETCH -> abs(params[2]) < 0.001f &&
+                (kind != CcEffectKind.SWIRL || abs(params[0]) < 0.001f) &&
+                (kind != CcEffectKind.RIPPLE || abs(params[0]) < 0.0001f)
+            CcEffectKind.BLUR_DIR -> params[0] < 0.01f && params[2] < 0.0001f
+            CcEffectKind.RADIAL -> abs(params[2]) < 0.002f
+            CcEffectKind.PULSE -> abs(params[0] - 1f) < 0.001f
+            CcEffectKind.MIRROR_GHOST -> params[2] < 0.01f
+            else -> false
         }
-        return ccApplyFx(input, kind, ccEffectParams(effect, timeUs), timeS)
+        if (identity) return input
+        if (kind == CcEffectKind.COLOR) {
+            // Vignette pendekatan lewat jalur color-adjust.
+            return ccApplyAdjust(input, CcAdjust(vignette = params[0]))
+        }
+        return ccApplyFx(input, kind, params, timeS)
     }
 
     private fun ccApplyFx(
@@ -1768,6 +2151,107 @@ class GlEngine(
             }
         """
 
+        private const val FS_TINT = """
+            precision mediump float;
+            varying vec2 v_uv;
+            uniform sampler2D uTexture;
+            uniform vec4 uTint;
+            void main() {
+                vec4 c = texture2D(uTexture, v_uv);
+                gl_FragColor = vec4(c.rgb * uTint.rgb, c.a) * uTint.a;
+            }
+        """
+        private const val FS_CLIP = """
+            precision mediump float;
+            varying vec2 v_uv;
+            uniform sampler2D uSrc;
+            uniform sampler2D uMask;
+            void main() {
+                gl_FragColor = texture2D(uSrc, v_uv)
+                    * texture2D(uMask, v_uv).a;
+            }
+        """
+        // Composite mode blend tanpa blendShader asli (premultiplied,
+        // rumus W3C). uMode = ordinal BlendMode. Terbukti harness:
+        // darken fallback MAE sama dengan blendShader asli (template 1).
+        private const val FS_BLEND = """
+            precision mediump float;
+            varying vec2 v_uv;
+            uniform sampler2D uSrc;
+            uniform sampler2D uDst;
+            uniform int uMode;
+            uniform float uOpacity;
+            vec3 blendRgb(vec3 b, vec3 s) {
+                if (uMode == 1) return 1.0 - (1.0 - b) * (1.0 - s);
+                if (uMode == 2) return b * s;
+                if (uMode == 3) return mix(2.0*b*s,
+                    1.0-2.0*(1.0-b)*(1.0-s), step(vec3(0.5), b));
+                if (uMode == 4) return min(b, s);
+                if (uMode == 5) return max(b, s);
+                if (uMode == 6) return abs(b - s);
+                if (uMode == 7) return b + s - 2.0*b*s;
+                if (uMode == 8) return clamp(b + s, 0.0, 1.0);
+                if (uMode == 9) return clamp(b + s - 1.0, 0.0, 1.0);
+                if (uMode == 10) return mix(1.0-2.0*(1.0-b)*(1.0-s),
+                    2.0*b*s, step(s, vec3(0.5)));
+                if (uMode == 11) {
+                    vec3 d = mix(((16.0*b-12.0)*b+4.0)*b, sqrt(b),
+                        step(vec3(0.25), b));
+                    return mix(b-(1.0-2.0*s)*b*(1.0-b),
+                        b+(2.0*s-1.0)*(d-b), step(vec3(0.5), s));
+                }
+                if (uMode == 12) return clamp(b / max(1.0 - s, 0.001),
+                    0.0, 1.0);
+                if (uMode == 13) return mix(2.0*b*s,
+                    1.0-2.0*(1.0-b)*(1.0-s), step(vec3(0.5), s));
+                return s;
+            }
+            float lum(vec3 c) { return dot(c, vec3(0.3, 0.59, 0.11)); }
+            vec3 clipColor(vec3 c) {
+                float l = lum(c);
+                float n = min(min(c.r, c.g), c.b);
+                float x = max(max(c.r, c.g), c.b);
+                if (n < 0.0) c = l + (c - l) * l / max(l - n, 0.001);
+                if (x > 1.0) c = l + (c - l) * (1.0 - l)
+                    / max(x - l, 0.001);
+                return c;
+            }
+            vec3 setLum(vec3 c, float l) {
+                return clipColor(c + (l - lum(c)));
+            }
+            float sat(vec3 c) {
+                return max(max(c.r, c.g), c.b)
+                    - min(min(c.r, c.g), c.b);
+            }
+            vec3 setSat(vec3 c, float s) {
+                float mn = min(min(c.r, c.g), c.b);
+                float mx = max(max(c.r, c.g), c.b);
+                if (mx <= mn) return vec3(0.0);
+                return (c - mn) * s / (mx - mn);
+            }
+            void main() {
+                vec4 src = texture2D(uSrc, v_uv) * uOpacity;
+                vec4 dst = texture2D(uDst, v_uv);
+                vec3 cs = src.a > 0.001 ? src.rgb / src.a : vec3(0.0);
+                vec3 cb = dst.a > 0.001 ? dst.rgb / dst.a : vec3(0.0);
+                vec3 blended;
+                if (uMode == 14) blended = setLum(setSat(cs, sat(cb)), lum(cb));
+                else if (uMode == 15) blended = setLum(setSat(cb, sat(cs)), lum(cb));
+                else if (uMode == 16) blended = setLum(cs, lum(cb));
+                else if (uMode == 17) blended = setLum(cb, lum(cs));
+                else if (uMode == 18) blended = mix(cb, cs,
+                    step(lum(cb), lum(cs)));
+                else if (uMode == 19) blended = mix(cs, cb,
+                    step(lum(cb), lum(cs)));
+                else blended = blendRgb(cb, cs);
+                vec3 co = src.a * (1.0 - dst.a) * cs
+                    + src.a * dst.a * blended
+                    + (1.0 - src.a) * dst.rgb;
+                gl_FragColor = vec4(co,
+                    src.a + dst.a * (1.0 - src.a));
+            }
+        """
+
         // ---- Shader pendekatan CapCut (tulisan sendiri) ----
         private const val VS_CC = """
             attribute vec2 aPosition;
@@ -1845,65 +2329,101 @@ class GlEngine(
             vec4 sampleAt(vec2 uv) {
                 return texture2D(uTexture, clamp(uv, vec2(0.0), vec2(1.0)));
             }
+            float hash(float n) {
+                return fract(sin(n) * 43758.5453);
+            }
             void main() {
                 vec2 uv = v_uv;
                 vec4 c = sampleAt(uv);
                 if (uKind == 0) {
-                    // Pantulan Segala Arah: hantu cermin halus di sumbu shift.
-                    vec2 m = vec2(2.0 * uParams.x - uv.x, 2.0 * (1.0 - uParams.y) - uv.y);
-                    c = mix(c, sampleAt(m), uParams.z);
+                    // Pantulan Segala Arah: lipat cermin di sumbu shift
+                    // (yang bergetar lewat keyframe), dicampur sebesar
+                    // range; blur melembutkan lipatan.
+                    vec2 axis = vec2(uParams.x, 1.0 - uParams.y);
+                    vec2 folded = axis - abs(uv - axis);
+                    vec4 f = sampleAt(folded);
+                    if (uParams.w > 0.01) {
+                        vec2 b = uTexel * (2.0 + 10.0 * uParams.w);
+                        f = (f + sampleAt(folded + b) + sampleAt(folded - b) +
+                             sampleAt(folded + vec2(b.x, -b.y)) +
+                             sampleAt(folded - vec2(b.x, -b.y))) * 0.2;
+                    }
+                    c = mix(c, f, clamp(uParams.z, 0.0, 0.85));
                 } else if (uKind == 1) {
                     // Cermin: balik horizontal penuh.
                     c = sampleAt(vec2(1.0 - uv.x, uv.y));
                 } else if (uKind == 2) {
-                    // Kaca/Lensa Pembesar: tonjolan radial di pusat shift.
+                    // Kaca/Lensa Pembesar: tonjolan radial di pusat
+                    // shift; intensity keyframe kecil = denyut zoom,
+                    // size = radius tonjolan.
                     vec2 center = vec2(uParams.x, 1.0 - uParams.y);
                     vec2 d = uv - center;
-                    float r = length(d) / (0.5 * max(uParams.w, 0.2));
-                    float zoom = 1.0 + uParams.z * 1.3 * exp(-r * r * 2.0);
-                    c = sampleAt(center + d / zoom);
+                    float r = length(d) / (0.35 * max(uParams.w, 0.4));
+                    float zoom = 1.0 + uParams.z * 0.9 * exp(-r * r * 1.5);
+                    c = sampleAt(center + d / max(zoom, 0.2));
                 } else if (uKind == 3) {
-                    // Ritme Layar: pulse zoom mengikuti beat.
-                    float s = 1.0 + 0.045 * abs(sin(uTime * 8.8));
-                    c = sampleAt(vec2(0.5) + (uv - vec2(0.5)) / s);
+                    // Ritme Layar/Screen Pulse: skala zoom sudah dari
+                    // waveform keyframe intensity+size (selaras beat).
+                    c = sampleAt(vec2(0.5) + (uv - vec2(0.5)) / max(uParams.x, 0.5));
                 } else if (uKind == 4) {
-                    // Peregangan Piksel: rentang ke tepi shift sebesar distorsi.
-                    vec2 edge = vec2(uParams.x, 1.0 - uParams.y);
-                    vec2 d = edge - uv;
-                    vec2 stretched = uv + d * uParams.z * abs(d);
+                    // Peregangan Piksel: regang sepanjang arah rotate
+                    // (putaran) menjauhi jangkar shift, sebesar
+                    // distortion yang sudah di-clamp.
+                    vec2 anchor = vec2(uParams.x, 1.0 - uParams.y);
+                    float ang = uParams.w * 6.28318;
+                    vec2 dir = vec2(cos(ang), sin(ang));
+                    vec2 d = uv - anchor;
+                    float along = dot(d, dir);
+                    vec2 stretched = uv - dir * (uParams.z * along * abs(along));
                     c = sampleAt(stretched);
                 } else if (uKind == 5) {
-                    // Kabur Miring: blur arah diagonal.
-                    float b = clamp(uParams.x, 0.0, 1.0);
-                    if (b > 0.01) {
-                        vec2 dir = vec2(1.0, 0.6) * uTexel * (2.0 + 10.0 * b);
-                        vec4 sum = c * 0.28;
-                        sum += sampleAt(uv + dir) * 0.18;
-                        sum += sampleAt(uv - dir) * 0.18;
-                        sum += sampleAt(uv + dir * 2.0) * 0.12;
-                        sum += sampleAt(uv - dir * 2.0) * 0.12;
-                        sum += sampleAt(uv + vec2(-dir.y, dir.x)) * 0.06;
-                        sum += sampleAt(uv - vec2(-dir.y, dir.x)) * 0.06;
-                        c = mix(c, sum, min(0.9, b + 0.3));
+                    // Kabur Miring/Oblique/Jitter Blur: blur searah
+                    // rotate (putaran), panjang dari blur keyframe;
+                    // Jitter Blur menambah goyangan per frame.
+                    float b = clamp(uParams.x, 0.0, 1.2);
+                    float ang = uParams.y * 6.28318;
+                    vec2 dir = vec2(cos(ang), sin(ang)) *
+                        uTexel * (1.0 + 14.0 * b);
+                    vec2 base = uv;
+                    if (uParams.z > 0.0001) {
+                        float frame = floor(uTime * 30.0);
+                        base += vec2(hash(frame) - 0.5,
+                                     hash(frame + 57.0) - 0.5) *
+                            2.0 * uParams.z;
                     }
+                    vec4 sum = sampleAt(base) * 0.30;
+                    sum += sampleAt(base + dir) * 0.20;
+                    sum += sampleAt(base - dir) * 0.20;
+                    sum += sampleAt(base + dir * 2.0) * 0.10;
+                    sum += sampleAt(base - dir * 2.0) * 0.10;
+                    sum += sampleAt(base + dir * 0.5) * 0.05;
+                    sum += sampleAt(base - dir * 0.5) * 0.05;
+                    c = mix(c, sum, clamp(b * 1.1, 0.0, 0.92));
                 } else if (uKind == 6) {
-                    // Ruang Berputar: pusaran halus di pusat.
+                    // Ruang Berputar: pusaran halus; sudut sudah
+                    // di-clamp dari rotate keyframe, radius dari size.
                     vec2 d = uv - vec2(0.5);
-                    float ang = (uParams.x - 0.5) * 1.6 * exp(-dot(d, d) * 6.0);
+                    float sigma = 0.30 * max(uParams.y, 0.4);
+                    float ang = uParams.x * exp(-dot(d, d) / (2.0 * sigma * sigma));
                     float ca = cos(ang);
                     float sa = sin(ang);
                     c = sampleAt(vec2(0.5) + vec2(d.x * ca - d.y * sa,
                                                   d.x * sa + d.y * ca));
                 } else if (uKind == 7) {
-                    // Guncang: jitter posisi cepat.
-                    vec2 off = vec2(sin(uTime * 47.0), cos(uTime * 39.0)) * 0.012;
+                    // Guncang: offset acak per frame, amplitudo dari
+                    // intensity, laju dari speed.
+                    float frame = floor(uTime * max(uParams.y, 1.0));
+                    vec2 off = vec2(hash(frame) - 0.5,
+                                    hash(frame + 131.0) - 0.5) *
+                        2.0 * uParams.x;
                     c = sampleAt(uv + off);
                 } else if (uKind == 8) {
-                    // Riak: gelombang radial dari pusat.
+                    // Riak: gelombang radial; amplitudo distortion
+                    // keyframe, fase/tanda dari speed.
                     vec2 d = uv - vec2(0.5);
                     float r = length(d);
-                    float amp = 0.010 * clamp(uParams.x, 0.0, 1.0);
-                    float off = sin(r * 40.0 - uTime * 9.0) * amp * exp(-r * 1.4);
+                    float off = sin(r * 44.0 - uTime * uParams.y) *
+                        uParams.x * exp(-r * 1.6);
                     c = sampleAt(uv + (r > 0.001 ? d / r * off : vec2(0.0)));
                 } else if (uKind == 9) {
                     // Pertajam: unsharp 4-tap.
@@ -1913,6 +2433,22 @@ class GlEngine(
                                  sampleAt(uv + vec2(0.0, uTexel.y)) +
                                  sampleAt(uv - vec2(0.0, uTexel.y))) * 0.25;
                     c = c + (c - blur) * k;
+                } else if (uKind == 11) {
+                    // Kabur Krom/Color Glitch: pisah kanal RGB +
+                    // blur ringan sebesar blur keyframe.
+                    vec2 shift = vec2(uParams.y, uParams.z) * 0.03 +
+                        vec2(0.004 + 0.010 * uParams.x, 0.0);
+                    float frame = floor(uTime * (6.0 + 24.0 * uParams.w));
+                    shift.x += (hash(frame) - 0.5) * 0.008 * uParams.w;
+                    vec4 cr = sampleAt(uv + shift);
+                    vec4 cb = sampleAt(uv - shift);
+                    c = vec4(cr.r, c.g, cb.b, c.a);
+                    if (uParams.x > 0.01) {
+                        vec2 dir = vec2(uTexel.x, 0.0) * (1.0 + 10.0 * uParams.x);
+                        vec4 sum = c * 0.5 + sampleAt(uv + dir) * 0.25 +
+                            sampleAt(uv - dir) * 0.25;
+                        c = mix(c, sum, clamp(uParams.x, 0.0, 0.8));
+                    }
                 } else if (uKind == 10) {
                     // Color-adjust dasar (premultiplied: kerja di rgb/a).
                     float a = max(c.a, 0.001);

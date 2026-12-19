@@ -471,3 +471,121 @@ fun fittedCanvasSize(
     val r = ratio.coerceIn(0.2f, 5f)
     return if (aw / ah > r) (ah * r) to ah else aw to (aw / r)
 }
+
+/**
+ * Mode blend Alight Motion yang dirender shader composite kita bila
+ * layer tidak membawa blendShader asli (atau shadernya gagal jalan).
+ * Sensus 479 template (19 Des 2026): mode selain mask/screen/exclude
+ * selalu membawa blendShader asli; fallback ini menutup sisanya supaya
+ * tidak diam-diam jadi normal. Urutan ordinal = uniform uMode shader.
+ */
+enum class BlendMode {
+    NORMAL, SCREEN, MULTIPLY, OVERLAY, DARKEN, LIGHTEN, DIFF, EXCLUSION,
+    LINEAR_DODGE, SUBTRACT, HARD_LIGHT, SOFT_LIGHT, COLOR_DODGE,
+    SOFT_OVERLAY, HUE, SATURATION, COLOR, LUMINANCE, LIGHTER_COLOR,
+    DARKER_COLOR, MASK, EXCLUDE
+}
+
+fun blendModeOf(name: String): BlendMode = when (name.trim().lowercase()) {
+    "screen" -> BlendMode.SCREEN
+    "multiply" -> BlendMode.MULTIPLY
+    "overlay" -> BlendMode.OVERLAY
+    "darken" -> BlendMode.DARKEN
+    "lighten" -> BlendMode.LIGHTEN
+    "diff", "difference" -> BlendMode.DIFF
+    "exclusion" -> BlendMode.EXCLUSION
+    "linear-dodge", "add" -> BlendMode.LINEAR_DODGE
+    "subtract" -> BlendMode.SUBTRACT
+    "hard-light" -> BlendMode.HARD_LIGHT
+    "soft-light" -> BlendMode.SOFT_LIGHT
+    "color-dodge" -> BlendMode.COLOR_DODGE
+    "soft-overlay" -> BlendMode.SOFT_OVERLAY
+    "hue" -> BlendMode.HUE
+    "saturation" -> BlendMode.SATURATION
+    "color" -> BlendMode.COLOR
+    "luminance" -> BlendMode.LUMINANCE
+    "lighter-color" -> BlendMode.LIGHTER_COLOR
+    "darker-color" -> BlendMode.DARKER_COLOR
+    "mask" -> BlendMode.MASK
+    "exclude" -> BlendMode.EXCLUDE
+    else -> BlendMode.NORMAL
+}
+
+/** Mode yang sudah tepat lewat glBlendFunc (premultiplied). */
+fun BlendMode.usesGlBlendFunc(): Boolean = when (this) {
+    BlendMode.NORMAL, BlendMode.MASK, BlendMode.EXCLUDE, BlendMode.SCREEN,
+    BlendMode.MULTIPLY, BlendMode.LINEAR_DODGE, BlendMode.SUBTRACT -> true
+    else -> false
+}
+
+/** Komposisi affine: hasil = outer ∘ inner (inner diterapkan dulu). */
+fun composeAffine(outer: Affine, inner: Affine): Affine = Affine(
+    a = outer.a * inner.a + outer.b * inner.c,
+    b = outer.a * inner.b + outer.b * inner.d,
+    tx = outer.a * inner.tx + outer.b * inner.ty + outer.tx,
+    c = outer.c * inner.a + outer.d * inner.c,
+    d = outer.c * inner.b + outer.d * inner.d,
+    ty = outer.c * inner.tx + outer.d * inner.ty + outer.ty
+)
+
+/**
+ * Satu copy layer: 24 float per copy per frame (copies.data track
+ * stride count*24, atau list statis count*24). [0..15] mat4 row-major
+ * memetakan koordinat lokal ternormalisasi berpusat (X=u-0,5,
+ * Y=0,5-v, y ke atas) ke offset piksel dari pusat layer; [16] alpha
+ * copy; [20..23] warna RGBA. Terbukti harness template 100 (lingkaran
+ * glow) dan 590 (jejak teks)): MAE membaik, bentuk di posisi referensi.
+ */
+fun copyAffine(layerWidth: Float, layerHeight: Float, v: FloatArray, offset: Int): Affine {
+    val lw = if (layerWidth > 0f) layerWidth else 1f
+    val lh = if (layerHeight > 0f) layerHeight else lw
+    val a = v[offset]; val b = v[offset + 1]; val tx = v[offset + 3]
+    val c = v[offset + 4]; val d = v[offset + 5]; val ty = v[offset + 7]
+    return Affine(
+        a = a / lw, b = -b / lw,
+        tx = tx / lw + 0.5f - a / (2f * lw) + b / (2f * lw),
+        c = -c / lh, d = d / lh,
+        ty = 0.5f - ty / lh + c / (2f * lh) - d / (2f * lh)
+    )
+}
+
+fun copyAlpha(v: FloatArray, offset: Int): Float =
+    (v[offset + 16] * v[offset + 23]).coerceIn(0f, 1f)
+
+/**
+ * SDF outline: gambar grayscale signed distance, 128 di tepi bentuk,
+ * <128 di dalam, >128 di luar, jangkauan reach piksel layer.
+ * [dist] > 0 di dalam (piksel layer), [aa] lebar transisi anti-alias.
+ */
+fun sdfDist(gray: Int, reach: Float): Float = (128f - gray) / 127f * reach
+
+fun sdfFillAlpha(dist: Float, aa: Float): Float =
+    (0.5f + dist / max(0.001f, aa)).coerceIn(0f, 1f)
+
+/** Alpha pita stroke selebar [strokeSize] piksel layer di sekitar tepi. */
+fun sdfStrokeAlpha(dist: Float, strokeSize: Float, aa: Float): Float =
+    (0.5f + (strokeSize / 2f - kotlin.math.abs(dist)) / max(0.001f, aa))
+        .coerceIn(0f, 1f)
+
+/** Satu kontur poly: potongan points[base..base+count), tertutup/terbuka. */
+data class PolyContour(val base: Int, val count: Int, val closed: Boolean, val mode: Int)
+
+/**
+ * Titik poly frame ini dari list statis atau track (stride =
+ * vec4Count*4 float, pasangan x,y piksel layer berpusat y-ke-atas).
+ * Points statis bisa punya padding (0,0) di ujung: kontur yang
+ * menentukan titik sah, bukan panjang array.
+ */
+fun polyPointsAt(
+    staticPoints: FloatArray?,
+    track: TrackRef?,
+    relFrame: Int,
+    tracks: FloatArray?
+): FloatArray {
+    if (track != null && tracks != null && tracks.isNotEmpty()) {
+        val base = track.indexAt(relFrame, tracks.size)
+        val end = min(tracks.size, base + track.stride)
+        return tracks.copyOfRange(base, max(base, end))
+    }
+    return staticPoints ?: FloatArray(0)
+}

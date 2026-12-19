@@ -34,11 +34,19 @@ import kotlin.math.sin
  *   keyframe alpha 0->1 tampil; scale keyframe 1,05->1,4).
  *
  * Efek dominan katalog dirender shader pendekatan tulisan sendiri dari
- * nama + parameter efek (lihat GlRenderer): Pantulan Segala Arah,
- * Kaca/Lensa Pembesar, Ritme Layar, Peregangan Piksel, Kabur Miring,
- * Cermin, Ruang Berputar, Guncang, Riak. Efek lain (face effect,
- * Border Elektrik, Astral, LUT/color-wheels/HSL, font asli) tidak
- * ditiru persis dan dilabeli jujur lewat [RenderPlan.unsupported] /
+ * nama + parameter efek (lihat [capCutEffectParams] + GlRenderer):
+ * Pantulan Segala Arah, Kaca/Lensa Pembesar (+ alias Magnifying
+ * Glass), Ritme Layar (+ Screen Pulse), Peregangan Piksel, Kabur
+ * Miring (+ Oblique/Jitter Blur), Cermin, Ruang Berputar
+ * (+ Spinning Space), Guncang, Riak (+ Ripple), Kabur Krom/Color
+ * Glitch, Pertajam. Parameter draft (keyframe intensity/shift/blur/
+ * distortion/rotate) benar-benar menggerakkan efek; pemetaan hasil
+ * sensus 21 template + harness frame foto-beda yang mengisolasi efek
+ * (tools/fidelity/capcut.py). Efek lain (face effect, Border
+ * Elektrik/Electro Border, Astral, Kilauan/Sparkle, Gempa Matahari,
+ * Bayangan cahaya, Bermain pendulum, LUT/color-wheels/HSL/kurva
+ * warna, font asli, overlay compound) tidak ditiru persis dan
+ * dilabeli jujur per template lewat [RenderPlan.unsupported] /
  * [RenderPlan.supportedEffects] untuk ditampilkan di Detail.
  */
 
@@ -99,22 +107,157 @@ class CcTrack(val points: List<CcKeyframe>) {
 
 enum class CcEffectKind {
     MIRROR_GHOST, FLIP, RADIAL, PULSE, PIXEL_STRETCH, BLUR_DIR,
-    SWIRL, JITTER, RIPPLE, SHARPEN, COLOR, NONE
+    SWIRL, JITTER, RIPPLE, SHARPEN, COLOR, CHROMATIC, NONE
 }
 
-/** Nama efek CapCut -> shader pendekatan sendiri; null = tidak ditiru. */
+/**
+ * Nama efek CapCut -> shader pendekatan sendiri; null = tidak ditiru
+ * (dilabeli unsupported per template). Alias Inggris wajib ada:
+ * sensus 21 template katalog (19 Des 2026) menemukan Magnifying
+ * Glass (32 segmen), Screen Pulse, Ripple, Oblique Blur, Spinning
+ * Space, Smart Sharpen yang sebelumnya jatuh ke unsupported padahal
+ * efeknya sama dengan nama Indonesia-nya.
+ */
 fun capCutEffectKind(name: String): CcEffectKind? = when (name.trim().lowercase()) {
     "pantulan segala arah" -> CcEffectKind.MIRROR_GHOST
     "cermin" -> CcEffectKind.FLIP
-    "kaca pembesar", "lensa pembesar" -> CcEffectKind.RADIAL
-    "ritme layar" -> CcEffectKind.PULSE
+    "kaca pembesar", "lensa pembesar", "magnifying glass",
+    "sudut lebar", "perbesar lambat" -> CcEffectKind.RADIAL
+    "ritme layar", "screen pulse", "dorongan close-up" -> CcEffectKind.PULSE
     "peregangan piksel" -> CcEffectKind.PIXEL_STRETCH
-    "kabur miring", "jitter blur" -> CcEffectKind.BLUR_DIR
-    "ruang berputar" -> CcEffectKind.SWIRL
+    "kabur miring", "oblique blur", "jitter blur", "blur" ->
+        CcEffectKind.BLUR_DIR
+    "ruang berputar", "spinning space" -> CcEffectKind.SWIRL
     "guncang" -> CcEffectKind.JITTER
-    "riak" -> CcEffectKind.RIPPLE
-    "pertajam cerdas" -> CcEffectKind.SHARPEN
+    "riak", "ripple" -> CcEffectKind.RIPPLE
+    "pertajam cerdas", "smart sharpen", "mempertajam tepi" ->
+        CcEffectKind.SHARPEN
+    "kabur krom", "color glitch 2" -> CcEffectKind.CHROMATIC
+    "vignette" -> CcEffectKind.COLOR
     else -> null
+}
+
+/**
+ * Parameter shader pendekatan dari parameter efek draft, dievaluasi
+ * pada [timeUs] (keyframe parameter ikut). Pemetaan hasil sensus
+ * parameter 21 template + frame referensi (tools/fidelity/capcut.py
+ * mencerminkan rumus yang sama persis):
+ *
+ * - Pantulan: sumbu lipat cermin di (shiftX, shiftY) yang bergetar
+ *   lewat keyframe; kekuatan dari range. Sebelumnya hantu cermin
+ *   konstan 0,28 mengabaikan semua parameter.
+ * - Kaca/Magnifying: intensity keyframe kecil (±0,05) adalah denyut
+ *   zoom di pusat shift yang bergerak; size = radius. Lensa memakai
+ *   range (0..0,17) sebagai intensity; Sudut Lebar intensity positif
+ *   jadi pinch (negatif); Perbesar Lambat range jadi zoom pelan.
+ * - Ritme/Screen Pulse/Dorongan: zoom dari waveform keyframe
+ *   intensity+size (sudah selaras beat), bukan sinus bebas yang
+ *   fasenya ngawur. Segmen bertumpuk menguatkan secara alami.
+ * - Peregangan: distortion normal 0..0,16; distortion negatif besar
+ *   (template 267, -6..-20) terbukti bersih di referensi, jadi
+ *   di-clamp ke 0, bukan |distortion| yang menyeret piksel.
+ *   Arah regangan dari rotate (putaran) + jangkar shift.
+ * - Kabur Miring/Oblique/Jitter: blur keyframe 0..1 (denyut),
+ *   rotate = arah blur dalam putaran; Jitter Blur menambah jitter
+ *   dari intensity.
+ * - Ruang Berputar: rotate keyframe berosilasi ±0,6; nilai statis
+ *   raksasa (17,45 / -20,91 di template 254) terbukti bersih di
+ *   referensi, jadi sudut di-clamp kecil, bukan (rotate-0,5)*1,6
+ *   yang menghancurkan frame jadi pusaran.
+ * - Guncang: amplitudo dari intensity (0,05/0,1), frekuensi speed.
+ * - Riak: amplitudo distortion keyframe 0..1, fase dari speed.
+ */
+fun capCutEffectParams(effect: CcEffect, timeUs: Long): FloatArray {
+    fun p(name: String, default: Float): Float =
+        effect.paramAt("effects_adjust_$name", timeUs, default)
+    val name = effect.name.trim().lowercase()
+    return when (effect.kind) {
+        CcEffectKind.MIRROR_GHOST -> floatArrayOf(
+            p("horizontal_shift", 0.5f).coerceIn(0f, 1f),
+            p("vertical_shift", 0.5f).coerceIn(0f, 1f),
+            0.3f * p("range", 1f).coerceIn(0f, 1f),
+            p("blur", 0f).coerceIn(0f, 1f)
+        )
+        CcEffectKind.RADIAL -> when (name) {
+            "lensa pembesar" -> floatArrayOf(
+                0.5f, 0.5f,
+                p("range", 0f).coerceIn(0f, 0.5f) * 2.2f, 1.2f
+            )
+            "sudut lebar" -> floatArrayOf(
+                0.5f, 0.5f,
+                -p("intensity", 0f).coerceIn(0f, 1f) * 0.55f, 2.4f
+            )
+            "perbesar lambat" -> floatArrayOf(
+                p("horizontal_shift", 0.5f), p("vertical_shift", 0.5f),
+                p("range", 0f).coerceIn(0f, 0.5f) * 0.9f, 3.0f
+            )
+            else -> floatArrayOf(
+                p("horizontal_shift", 0.5f).coerceIn(0f, 1f),
+                p("vertical_shift", 0.5f).coerceIn(0f, 1f),
+                p("intensity", 0f).coerceIn(-0.6f, 1f),
+                max(0.4f, p("size", 1f))
+            )
+        }
+        CcEffectKind.PULSE -> if (name == "dorongan close-up") {
+            floatArrayOf(
+                1f + p("size", 0f).coerceIn(0f, 1f) * 0.09f, 0f, 0f, 0f
+            )
+        } else {
+            val intensity = p("intensity", 0f).coerceIn(-1.25f, 1f)
+            val size = p("size", 0.1f).coerceIn(0f, 1.6f)
+            floatArrayOf(
+                1f + intensity * 0.12f * (0.4f + 0.6f * min(size, 1f)),
+                0f, 0f, 0f
+            )
+        }
+        CcEffectKind.PIXEL_STRETCH -> floatArrayOf(
+            p("horizontal_shift", 0f).coerceIn(0f, 1f),
+            p("vertical_shift", 0f).coerceIn(0f, 1f),
+            p("distortion", 0f).coerceIn(0f, 0.25f) * 2.2f,
+            p("rotate", 0f)
+        )
+        CcEffectKind.BLUR_DIR -> floatArrayOf(
+            abs(p("blur", 0f)).coerceIn(0f, 1.2f),
+            p("rotate", 0f),
+            if (name == "jitter blur") {
+                abs(p("intensity", 0f)).coerceIn(0f, 1f) * 0.012f
+            } else {
+                0f
+            },
+            0f
+        )
+        CcEffectKind.SWIRL -> floatArrayOf(
+            p("rotate", 0f).coerceIn(-1f, 1f) * 0.35f *
+                p("distortion", 1f).coerceIn(0f, 1f),
+            max(0.4f, p("size", 1f)),
+            0f, 0f
+        )
+        CcEffectKind.JITTER -> floatArrayOf(
+            p("intensity", 0.05f).coerceIn(0f, 0.5f) * 0.18f,
+            30f + p("speed", 1f).coerceIn(0f, 2f) * 25f,
+            0f, 0f
+        )
+        CcEffectKind.RIPPLE -> floatArrayOf(
+            p("distortion", 0f).coerceIn(0f, 1f) * 0.012f +
+                p("intensity", 0f).coerceIn(0f, 1f) * 0.010f,
+            6f + p("speed", 0f).coerceIn(-2f, 2f) * 8f,
+            0f, 0f
+        )
+        CcEffectKind.SHARPEN -> floatArrayOf(
+            p("sharpen", 0.3f).coerceIn(0f, 1f), 0f, 0f, 0f
+        )
+        CcEffectKind.CHROMATIC -> floatArrayOf(
+            abs(p("blur", 0f)).coerceIn(0f, 1.2f),
+            (p("horizontal_chromatic", 0.5f) - 0.5f).coerceIn(-0.5f, 0.5f),
+            (p("vertical_chromatic", 0.5f) - 0.5f).coerceIn(-0.5f, 0.5f),
+            p("speed", 0f).coerceIn(0f, 1f)
+        )
+        CcEffectKind.COLOR -> floatArrayOf(
+            // Vignette: texture = kekuatan vignette.
+            p("texture", 0f).coerceIn(0f, 1f), 0f, 0f, 0f
+        )
+        else -> floatArrayOf(0f, 0f, 0f, 0f)
+    }
 }
 
 /** Satu segmen efek (terikat klip atau global apply_target_type=2). */
@@ -672,6 +815,14 @@ object CapCutParser {
                                             )
                                         }
                                     }
+                                    // Kelas warna yang tidak ditiru persis
+                                    // dilabeli, bukan hilang diam-diam.
+                                    "color_curves" ->
+                                        unsupported += "kurva warna (color curves)"
+                                    "hsl", "hsl_curves" ->
+                                        unsupported += "penyesuaian HSL"
+                                    "primary_color_wheels", "log_color_wheels" ->
+                                        unsupported += "color wheels"
                                 }
                             }
                         }
@@ -886,7 +1037,20 @@ object CapCutParser {
                 CcAdjust(saturation = value * 0.25f, contrast = value * 0.15f)
             }
             "mix_mode" -> CcAdjust()
-            else -> CcAdjust()
+            "lut" -> {
+                unsupported += "filter LUT (didekati saturasi/kontras)"
+                CcAdjust(saturation = value * 0.25f, contrast = value * 0.15f)
+            }
+            // Jenis adjust lain (light_sensation, white/black, clear,
+            // particle, bloom, smart_color_adjust, ...) tidak ditiru
+            // persis: labeli supaya tidak hilang diam-diam.
+            else -> {
+                val type = em.optString("type")
+                if (type.isNotBlank()) {
+                    unsupported += "penyesuaian warna $type"
+                }
+                CcAdjust()
+            }
         }
     }
 

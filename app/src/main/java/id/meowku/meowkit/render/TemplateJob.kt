@@ -177,8 +177,37 @@ class TextSpec(
     val layerWidthPx: Float = 0f, // acLayerSize: box anisotropik thd ini
     val layerHeightPx: Float = 0f,
     val programKey: String? = null, // kunci program glyph liveText (content.files[0])
-    val parts: List<TextPart> = emptyList()
-)
+    val parts: List<TextPart> = emptyList(),
+    // Warna isi animasi (fillColor bisa track {t,s:4}); null = statis.
+    val fillColorPv: ParamValue? = null
+) {
+    fun fillColorAt(relFrame: Int, tracks: FloatArray?): Int =
+        fillColorPv?.let { colorFromVec4(it.at(relFrame, tracks)) } ?: fillColor
+}
+
+/** Warna vec4 [r,g,b,a] 0..1 -> ARGB. */
+fun colorFromVec4(v: FloatArray): Int {
+    fun ch(i: Int): Int = ((v.getOrElse(i) { 0f }) * 255).toInt().coerceIn(0, 255)
+    return Color.argb(if (v.size > 3) ch(3) else 255, ch(0), ch(1), ch(2))
+}
+
+/** Penggandaan layer (copies): count copy, data 24 float per copy. */
+class CopiesSpec(
+    val count: Int,
+    val staticData: FloatArray?,
+    val dataTrack: TrackRef?
+) {
+    /** 24*count float copy pada frame relatif layer. */
+    fun dataAt(relFrame: Int, tracks: FloatArray?): FloatArray? {
+        staticData?.let { return it }
+        val ref = dataTrack ?: return null
+        if (tracks == null || tracks.isEmpty()) return null
+        val base = ref.indexAt(relFrame, tracks.size)
+        val end = minOf(tracks.size, base + count * 24)
+        if (end - base < 24) return null
+        return tracks.copyOfRange(base, end)
+    }
+}
 
 class AmLayer(
     val index: Int,
@@ -213,8 +242,94 @@ class AmLayer(
     val sdfFile: String? = null,
     val sdfBox: FloatArray? = null,
     // Video bawaan: waktu frame sumber (ms) per frame relatif layer.
-    val videoTimesMs: IntArray? = null
+    val videoTimesMs: IntArray? = null,
+    // v0.6.3: kelas layer yang sebelumnya hilang/aproksimasi.
+    val copies: CopiesSpec? = null,
+    val clips: List<AmLayer> = emptyList(),
+    val sdfFiles: List<String> = emptyList(),
+    val sdfFrameFile: IntArray? = null,
+    val sdfBoxPv: ParamValue? = null,
+    val sdfReach: Float = 8f,
+    val polyContours: List<PolyContour> = emptyList(),
+    val polyPointsTrack: TrackRef? = null,
+    val fillColorPv: ParamValue? = null,
+    val strokeColorPv: ParamValue? = null,
+    val strokeSizePv: ParamValue? = null,
+    val radiusPv: ParamValue? = null,
+    val zPv: ParamValue? = null,
+    val strokeCap: String = "round",
+    val strokeJoin: String = "round"
 ) {
+    fun fillColorAt(relFrame: Int, tracks: FloatArray?): Int =
+        fillColorPv?.let { colorFromVec4(it.at(relFrame, tracks)) } ?: fillColor
+
+    fun strokeColorAt(relFrame: Int, tracks: FloatArray?): Int =
+        strokeColorPv?.let { colorFromVec4(it.at(relFrame, tracks)) } ?: strokeColor
+
+    fun strokeSizeAt(relFrame: Int, tracks: FloatArray?): Float =
+        strokeSizePv?.scalarAt(relFrame, tracks)?.coerceAtLeast(0f) ?: strokeSize
+
+    fun radiusAt(relFrame: Int, tracks: FloatArray?): Float =
+        radiusPv?.scalarAt(relFrame, tracks) ?: radius
+
+    /** Kunci urut gambar pada frame scene ini (z bisa track). */
+    fun orderKeyAt(frame: Int, tracks: FloatArray?): LayerOrderKey {
+        val pv = zPv ?: return orderKey
+        val rel = maxOf(0, frame - start)
+        return LayerOrderKey(orderKey.pinnedLast, pv.scalarAt(rel, tracks), index)
+    }
+
+    /** Box SDF [x,y,w,h] piksel layer berpusat pada frame ini. */
+    fun sdfBoxAt(relFrame: Int, tracks: FloatArray?): FloatArray? =
+        sdfBoxPv?.at(relFrame, tracks) ?: sdfBox
+
+    /** Salinan layer tanpa copies (isi satu copy). */
+    fun withoutCopies(): AmLayer = AmLayer(
+        index = index, kind = kind, start = start, stop = stop,
+        orderKey = orderKey, blending = blending,
+        blendShaderKey = blendShaderKey, opacity = opacity,
+        prelude = prelude, effects = effects, shape = shape,
+        radius = radius, layerWidth = layerWidth, fill = fill,
+        slotIndex = slotIndex, assetFile = assetFile,
+        mediaWidth = mediaWidth, mediaHeight = mediaHeight,
+        mediaFill = mediaFill, fillColor = fillColor, gradient = gradient,
+        strokeColor = strokeColor, strokeSize = strokeSize,
+        embedScene = embedScene, textSpec = textSpec,
+        layerHeight = layerHeight, polyPoints = polyPoints,
+        sdfFile = sdfFile, sdfBox = sdfBox, videoTimesMs = videoTimesMs,
+        copies = null, clips = clips, sdfFiles = sdfFiles,
+        sdfFrameFile = sdfFrameFile, sdfBoxPv = sdfBoxPv,
+        sdfReach = sdfReach, polyContours = polyContours,
+        polyPointsTrack = polyPointsTrack, fillColorPv = fillColorPv,
+        strokeColorPv = strokeColorPv, strokeSizePv = strokeSizePv,
+        radiusPv = radiusPv, zPv = zPv, strokeCap = strokeCap,
+        strokeJoin = strokeJoin
+    )
+
+    /** File outline SDF frame ini (frameFile memetakan frame->file). */
+    fun sdfFileAt(relFrame: Int): String? {
+        if (sdfFiles.isEmpty()) return sdfFile
+        val ff = sdfFrameFile
+        val idx = if (ff != null && ff.isNotEmpty()) {
+            ff[relFrame.coerceIn(0, ff.lastIndex)]
+        } else {
+            0
+        }
+        return sdfFiles[idx.coerceIn(0, sdfFiles.lastIndex)]
+    }
+    /** Ukuran layer piksel frame ini (acLayerSize bisa track). */
+    fun layerWidthAt(relFrame: Int, tracks: FloatArray?): Float {
+        val pv = prelude["acLayerSize"] ?: return layerWidth
+        val v = pv.at(relFrame, tracks)
+        return if (v.isNotEmpty() && v[0] > 0f) v[0] else layerWidth
+    }
+
+    fun layerHeightAt(relFrame: Int, tracks: FloatArray?): Float {
+        val pv = prelude["acLayerSize"] ?: return layerHeight
+        val v = pv.at(relFrame, tracks)
+        return if (v.size > 1 && v[1] > 0f) v[1] else layerHeight
+    }
+
     fun matrixAt(relFrame: Int, tracks: FloatArray?): Affine {
         val m = prelude["acLayerToScreen"] ?: return Affine.IDENTITY
         return Affine.fromMatrix16(m.at(relFrame, tracks))
@@ -225,6 +340,16 @@ class AmLayer(
 
     val needsTracks: Boolean
         get() = opacity?.needsTracks == true ||
+            copies?.dataTrack != null ||
+            clips.any { it.needsTracks } ||
+            sdfBoxPv?.needsTracks == true ||
+            polyPointsTrack != null ||
+            fillColorPv?.needsTracks == true ||
+            strokeColorPv?.needsTracks == true ||
+            strokeSizePv?.needsTracks == true ||
+            radiusPv?.needsTracks == true ||
+            zPv?.needsTracks == true ||
+            textSpec?.fillColorPv?.needsTracks == true ||
             prelude.values.any { it.needsTracks } ||
             effects.any { e ->
                 e.params.values.any { it.needsTracks } ||
@@ -585,16 +710,58 @@ object TemplateJob {
         val blending = l.optString("blending", "normal")
         val blendShaderKey = if (l.isNull("blendShader")) null
         else l.optString("blendShader", "").ifBlank { null }
-        if (blending !in KNOWN_BLENDS && blendShaderKey == null) {
+        // Mode blend dikenal dirender blendShader asli atau shader
+        // fallback kita; nama asing saja yang dilabeli.
+        if (blendModeOf(blending) == BlendMode.NORMAL &&
+            blending != "normal" && blendShaderKey == null
+        ) {
             ctx.features += "mode blend $blending"
         }
-        if (!l.isNull("copies") && l.optJSONObject("copies") != null) {
-            ctx.features += "penggandaan layer (copies)"
+        // Copies: count copy, data list statis atau track stride
+        // count*24 (24 float per copy per frame).
+        var copies: CopiesSpec? = null
+        val copiesObj = l.optJSONObject("copies")
+        if (copiesObj != null) {
+            val count = copiesObj.optInt("count", 0)
+            val dataArr = copiesObj.optJSONArray("data")
+            val dataObj = copiesObj.optJSONObject("data")
+            copies = when {
+                count <= 0 -> null
+                dataArr != null -> CopiesSpec(
+                    count,
+                    FloatArray(dataArr.length()) { i ->
+                        dataArr.optDouble(i, 0.0).toFloat()
+                    },
+                    null
+                )
+                dataObj != null && dataObj.has("t") -> CopiesSpec(
+                    count, null,
+                    TrackRef(
+                        dataObj.optInt("t", 0),
+                        dataObj.optInt("s", count * 24).coerceAtLeast(24)
+                    )
+                )
+                else -> null
+            }
+            if (copies == null) ctx.features += "penggandaan layer (copies)"
         }
+        // Clips: layer anak yang digambar di dalam bentuk layer ini,
+        // di atas efek induk (terbukti template 1811 glass+teks).
+        val clips = mutableListOf<AmLayer>()
         val clipsArr = l.optJSONArray("clips")
-        if (clipsArr != null && clipsArr.length() > 0) {
-            ctx.features += "pemotongan layer (clips)"
+        if (clipsArr != null) {
+            for (i in 0 until clipsArr.length()) {
+                val cl = clipsArr.optJSONObject(i) ?: continue
+                parseLayer(i, cl, ctx, depth + 1)?.let { clips += it }
+            }
+            if (clipsArr.length() > 0 && clips.isEmpty()) {
+                ctx.features += "pemotongan layer (clips)"
+            }
         }
+        // held (content embed): rect bagian embed yang terlihat.
+        // Matriks layer sudah memposisikan embed utuh; menafsirkan held
+        // sebagai crop UV/quad membuat frame jauh lebih buruk di harness
+        // (59: MAE 6,5 -> 39,8), jadi held metadata, bukan transform.
         val prelude = parsePrelude(l.optJSONObject("prelude"))
         val layerSize = prelude["acLayerSize"]?.constValues
         val layerWidth = layerSize?.getOrNull(0) ?: 0f
@@ -621,7 +788,19 @@ object TemplateJob {
             polyPoints: FloatArray? = null,
             sdfFile: String? = null,
             sdfBox: FloatArray? = null,
-            videoTimesMs: IntArray? = null
+            videoTimesMs: IntArray? = null,
+            sdfFiles: List<String> = emptyList(),
+            sdfFrameFile: IntArray? = null,
+            sdfBoxPv: ParamValue? = null,
+            sdfReach: Float = 8f,
+            polyContours: List<PolyContour> = emptyList(),
+            polyPointsTrack: TrackRef? = null,
+            fillColorPv: ParamValue? = null,
+            strokeColorPv: ParamValue? = null,
+            strokeSizePv: ParamValue? = null,
+            radiusPv: ParamValue? = null,
+            strokeCap: String = "round",
+            strokeJoin: String = "round"
         ) = AmLayer(
             index = index, kind = kind,
             start = l.optInt("start", 0), stop = l.optInt("stop", 0),
@@ -641,7 +820,15 @@ object TemplateJob {
             embedScene = embedScene, textSpec = textSpec,
             layerHeight = layerHeight,
             polyPoints = polyPoints, sdfFile = sdfFile, sdfBox = sdfBox,
-            videoTimesMs = videoTimesMs
+            videoTimesMs = videoTimesMs,
+            copies = copies, clips = clips,
+            sdfFiles = sdfFiles, sdfFrameFile = sdfFrameFile,
+            sdfBoxPv = sdfBoxPv, sdfReach = sdfReach,
+            polyContours = polyContours, polyPointsTrack = polyPointsTrack,
+            fillColorPv = fillColorPv, strokeColorPv = strokeColorPv,
+            strokeSizePv = strokeSizePv, radiusPv = radiusPv,
+            zPv = parseParamValue("float", l.opt("z")),
+            strokeCap = strokeCap, strokeJoin = strokeJoin
         )
 
         when (kindName) {
@@ -718,13 +905,18 @@ object TemplateJob {
                         layerWidthPx = layerSize?.getOrNull(0) ?: 0f,
                         layerHeightPx = layerSize?.getOrNull(1) ?: 0f,
                         programKey = programKey,
-                        parts = parts
+                        parts = parts,
+                        fillColorPv = parseParamValue(
+                            "vec4", content.opt("fillColor")
+                        )
                     )
                 )
             }
             "shape" -> Unit
             "drawing" -> {
-                // Drawing kosong (hanya label) tidak menggambar apa pun.
+                // Drawing kosong tidak menggambar apa pun (sensus:
+                // 3/3 drawing di katalog empty:true), jadi bukan kelas
+                // hilang dan tidak dilabeli. Non-kosong dilabeli.
                 if (content == null || content.optBoolean("empty", false)) {
                     return null
                 }
@@ -744,27 +936,70 @@ object TemplateJob {
             return null
         }
         var polyPoints: FloatArray? = null
+        var polyContours: List<PolyContour> = emptyList()
+        var polyPointsTrack: TrackRef? = null
         var sdfFile: String? = null
         var sdfBox: FloatArray? = null
+        var sdfFiles: List<String> = emptyList()
+        var sdfFrameFile: IntArray? = null
+        var sdfBoxPv: ParamValue? = null
+        var sdfReach = 8f
         if (shape == "poly") {
-            val pts = content.optJSONObject("poly")?.optJSONArray("points")
-            if (pts == null || pts.length() < 6) {
-                ctx.features += "bentuk khusus (poly)"
-                return null
+            val poly = content.optJSONObject("poly")
+            val contoursArr = poly?.optJSONArray("contours")
+            if (contoursArr != null) {
+                polyContours = (0 until contoursArr.length()).mapNotNull { i ->
+                    val c = contoursArr.optJSONObject(i) ?: return@mapNotNull null
+                    PolyContour(
+                        base = c.optInt("base", 0),
+                        count = c.optInt("count", 0),
+                        closed = c.optBoolean("closed", true),
+                        mode = c.optInt("mode", 0)
+                    )
+                }
             }
-            polyPoints = FloatArray(pts.length()) { i ->
-                pts.optDouble(i, 0.0).toFloat()
+            val ptsArr = poly?.optJSONArray("points")
+            val ptsObj = poly?.optJSONObject("points")
+            when {
+                ptsArr != null && ptsArr.length() >= 4 -> {
+                    polyPoints = FloatArray(ptsArr.length()) { i ->
+                        ptsArr.optDouble(i, 0.0).toFloat()
+                    }
+                }
+                ptsObj != null && ptsObj.has("t") -> {
+                    // Titik animasi per frame (stride vec4Count*4).
+                    polyPointsTrack = TrackRef(
+                        ptsObj.optInt("t", 0),
+                        ptsObj.optInt("s", 4).coerceAtLeast(4)
+                    )
+                }
+                else -> {
+                    ctx.features += "bentuk khusus (poly)"
+                    return null
+                }
             }
         } else if (shape == "sdf") {
             val sdf = content.optJSONObject("sdf")
-            sdfFile = sdf?.optJSONArray("files")?.optString(0, "")
-                ?.ifBlank { null }
-            val boxArr = sdf?.optJSONArray("box")
-            if (sdfFile == null || boxArr == null || boxArr.length() < 4) {
+            val filesArr = sdf?.optJSONArray("files")
+            if (filesArr != null) {
+                sdfFiles = (0 until filesArr.length())
+                    .map { filesArr.optString(it, "") }
+                    .filter { it.isNotBlank() }
+            }
+            sdfFile = sdfFiles.firstOrNull()
+            val ffArr = sdf?.optJSONArray("frameFile")
+            if (ffArr != null && ffArr.length() > 0) {
+                sdfFrameFile = IntArray(ffArr.length()) { ffArr.optInt(it, 0) }
+            }
+            // Box statis [x,y,w,h] atau track {t,s:4} (outline animasi,
+            // mis. garis template 59 yang box-nya membesar per frame).
+            sdfBoxPv = parseParamValue("vec4", sdf?.opt("box"))
+            sdfBox = sdfBoxPv?.constValues
+            sdfReach = sdf?.optDouble("reach", 8.0)?.toFloat() ?: 8f
+            if (sdfFile == null || sdfBoxPv == null) {
                 ctx.features += "bentuk khusus (sdf)"
                 return null
             }
-            sdfBox = FloatArray(4) { i -> boxArr.optDouble(i, 0.0).toFloat() }
         }
 
         val fillName = content.optString("fill", "none")
@@ -777,6 +1012,7 @@ object TemplateJob {
         var fillColor = Color.TRANSPARENT
         var gradient: GradientSpec? = null
         var videoTimesMs: IntArray? = null
+        var fillColorPv: ParamValue? = null
 
         when (fillName) {
             "media" -> {
@@ -818,6 +1054,7 @@ object TemplateJob {
                 fill = FillKind.COLOR
                 fillColor = colorFromArray(content.optJSONArray("fillColor"))
                     ?: Color.TRANSPARENT
+                fillColorPv = parseParamValue("vec4", content.opt("fillColor"))
             }
             "gradient" -> {
                 val g = content.optJSONObject("gradient") ?: return null
@@ -843,23 +1080,42 @@ object TemplateJob {
 
         var strokeColor = Color.TRANSPARENT
         var strokeSize = 0f
+        var strokeColorPv: ParamValue? = null
+        var strokeSizePv: ParamValue? = null
+        var strokeCap = "round"
+        var strokeJoin = "round"
         val stroke = content.optJSONObject("stroke")
         if (stroke != null) {
             strokeColor = colorFromArray(stroke.optJSONArray("color")) ?: Color.TRANSPARENT
-            strokeSize = stroke.optDouble("size", 0.0).toFloat()
+            strokeColorPv = parseParamValue("vec4", stroke.opt("color"))
+            // size bisa angka atau track per frame.
+            strokeSizePv = parseParamValue("float", stroke.opt("size"))
+            strokeSize = strokeSizePv?.constValues?.firstOrNull() ?: 0f
+            strokeCap = stroke.optString("cap", "round")
+            strokeJoin = stroke.optString("join", "round")
         }
-        if (fill == FillKind.NONE && strokeSize <= 0f) return null
+        if (fill == FillKind.NONE && strokeSize <= 0f &&
+            strokeSizePv?.track == null
+        ) return null
 
         return base(
             kind = LayerKind.SHAPE,
             shape = shape,
-            radius = content.optDouble("radius", 0.0).toFloat(),
+            radius = parseParamValue("float", content.opt("radius"))
+                ?.constValues?.firstOrNull() ?: 0f,
+            radiusPv = parseParamValue("float", content.opt("radius")),
             fill = fill, slotIndex = slotIndex, assetFile = assetFile,
             mediaWidth = mediaWidth, mediaHeight = mediaHeight,
             mediaFill = mediaFill, fillColor = fillColor, gradient = gradient,
             strokeColor = strokeColor, strokeSize = strokeSize,
             polyPoints = polyPoints, sdfFile = sdfFile, sdfBox = sdfBox,
-            videoTimesMs = videoTimesMs
+            videoTimesMs = videoTimesMs,
+            sdfFiles = sdfFiles, sdfFrameFile = sdfFrameFile,
+            sdfBoxPv = sdfBoxPv, sdfReach = sdfReach,
+            polyContours = polyContours, polyPointsTrack = polyPointsTrack,
+            fillColorPv = fillColorPv, strokeColorPv = strokeColorPv,
+            strokeSizePv = strokeSizePv,
+            strokeCap = strokeCap, strokeJoin = strokeJoin
         )
     }
 
@@ -936,7 +1192,9 @@ object TemplateJob {
                     layer.assetFile?.let { out += it }
                 }
                 layer.sdfFile?.let { out += it }
+                out += layer.sdfFiles
                 layer.embedScene?.let { walk(it) }
+                for (clip in layer.clips) walk(AmScene(2, 2, 0, null, listOf(clip)))
             }
         }
         walk(scene)
@@ -1010,12 +1268,6 @@ object TemplateJob {
         }
     }
 
-    private val KNOWN_BLENDS = setOf(
-        "normal", "screen", "multiply", "overlay", "linear-dodge",
-        "mask", "exclude", "exclusion", "subtract", "darken", "lighten",
-        "diff", "soft-overlay", "soft-light", "luminance", "color",
-        "lighter-color", "add"
-    )
     private val KNOWN_SHAPES = setOf(".rect", ".roundrect", ".circle", "poly", "sdf")
 
     private val PRELUDE_TYPES = mapOf(

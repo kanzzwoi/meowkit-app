@@ -340,4 +340,92 @@ class RenderPlanTest {
         // 16:9 -> lebar penuh.
         assertEquals(332f to 186.75f, fittedCanvasSize(332f, 520f, 16f / 9f))
     }
+
+    @Test
+    fun pinnedLastDrawsInFrontOfHigherZ() {
+        // pinnedLast (697 layer di sensus) selalu paling depan,
+        // lalu z menaik, lalu indeks array.
+        val pinned = LayerOrderKey(pinnedLast = true, z = -100f, index = 0)
+        val highZ = LayerOrderKey(pinnedLast = false, z = 100f, index = 9)
+        assertTrue(pinned > highZ)
+        assertTrue(
+            LayerOrderKey(false, 1f, 0) < LayerOrderKey(false, 2f, 0)
+        )
+        assertTrue(
+            LayerOrderKey(false, 1f, 0) < LayerOrderKey(false, 1f, 1)
+        )
+    }
+
+    @Test
+    fun blendModesMapToShaderFallback() {
+        // Semua mode sensus dikenal; yang tidak tepat lewat glBlendFunc
+        // memakai shader composite, bukan diam-diam normal.
+        assertEquals(BlendMode.OVERLAY, blendModeOf("overlay"))
+        assertEquals(BlendMode.HUE, blendModeOf("hue"))
+        assertEquals(BlendMode.LUMINANCE, blendModeOf("luminance"))
+        assertEquals(BlendMode.LINEAR_DODGE, blendModeOf("linear-dodge"))
+        assertEquals(BlendMode.NORMAL, blendModeOf("tidak-ada"))
+        assertTrue(BlendMode.MASK.usesGlBlendFunc())
+        assertTrue(BlendMode.SCREEN.usesGlBlendFunc())
+        assertTrue(!BlendMode.OVERLAY.usesGlBlendFunc())
+        assertTrue(!BlendMode.DIFF.usesGlBlendFunc())
+    }
+
+    @Test
+    fun copyAffineMapsUnitLayerToCopyRect() {
+        // Copy template 100: mat4 sx=161, sy=286, tx=14.8, ty=-175,
+        // alpha 0.034, warna putih; layer 200x200.
+        val v = FloatArray(24)
+        v[0] = 161f; v[3] = 14.8f; v[5] = 286f; v[7] = -175f
+        v[10] = 1f; v[15] = 1f; v[16] = 0.034f; v[17] = 0.034f
+        v[18] = 1f; v[20] = 1f; v[21] = 1f; v[22] = 1f; v[23] = 1f
+        val affine = copyAffine(200f, 200f, v, 0)
+        // Pusat copy di pusat layer + offset piksel (y ke atas dibalik).
+        assertEquals(0.5f + 14.8f / 200f, affine.mapX(0.5f, 0.5f), 0.001f)
+        assertEquals(0.5f + 175f / 200f, affine.mapY(0.5f, 0.5f), 0.001f)
+        // Lebar copy 161 piksel dari layer 200.
+        assertEquals(
+            161f / 200f,
+            affine.mapX(1f, 0.5f) - affine.mapX(0f, 0.5f), 0.001f
+        )
+        assertEquals(0.034f, copyAlpha(v, 0), 0.0001f)
+    }
+
+    @Test
+    fun sdfAlphaFromSignedDistance() {
+        // 128 = tepi, 0 = dalam jauh, 255 = luar jauh (reach 15.74).
+        assertEquals(0f, sdfDist(128, 15.74f), 0.01f)
+        assertTrue(sdfDist(0, 15.74f) > 15f)
+        assertTrue(sdfDist(255, 15.74f) < -15f)
+        // Fill penuh di dalam, kosong di luar, setengah di tepi.
+        assertEquals(1f, sdfFillAlpha(10f, 3f), 0.001f)
+        assertEquals(0f, sdfFillAlpha(-10f, 3f), 0.001f)
+        assertEquals(0.5f, sdfFillAlpha(0f, 3f), 0.001f)
+        // Stroke size 4: penuh di tepi, hilang 4 piksel dari tepi.
+        assertEquals(1f, sdfStrokeAlpha(0f, 4f, 1f), 0.001f)
+        assertEquals(0f, sdfStrokeAlpha(4f, 4f, 1f), 0.001f)
+        assertEquals(0f, sdfStrokeAlpha(-4f, 4f, 1f), 0.001f)
+    }
+
+    @Test
+    fun polyPointsTrackPerFrame() {
+        // Titik poly animasi: stride 20 float (5 vec4), frame bergeser.
+        val tracks = FloatArray(60) { it.toFloat() }
+        val track = TrackRef(offset = 0, stride = 20)
+        val frame1 = polyPointsAt(null, track, 1, tracks)
+        assertEquals(20f, frame1[0], 0.001f)
+        assertEquals(20, frame1.size)
+        // Statis apa adanya (padding ditangani kontur).
+        val static = floatArrayOf(1f, 2f, 3f, 4f, 0f, 0f)
+        assertEquals(6, polyPointsAt(static, null, 0, null).size)
+    }
+
+    @Test
+    fun composeAffineAppliesInnerFirst() {
+        val outer = Affine(2f, 0f, 0.1f, 0f, 2f, 0.2f)
+        val inner = Affine(1f, 0f, 0.5f, 0f, 1f, -0.5f)
+        val composed = composeAffine(outer, inner)
+        assertEquals(2f * 0.5f + 0.1f, composed.mapX(0f, 0f), 0.001f)
+        assertEquals(2f * -0.5f + 0.2f, composed.mapY(0f, 0f), 0.001f)
+    }
 }

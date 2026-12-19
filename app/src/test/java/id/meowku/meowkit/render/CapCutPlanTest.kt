@@ -89,6 +89,118 @@ class CapCutPlanTest {
         assertNull(capCutEffectKind("Astral"))
     }
 
+    private fun effect(
+        name: String,
+        params: Map<String, Float> = emptyMap(),
+        tracks: Map<String, CcTrack> = emptyMap()
+    ): CcEffect = CcEffect(
+        name = name,
+        kind = capCutEffectKind(name),
+        startUs = 0L,
+        durationUs = 2_000_000L,
+        renderIndex = 0,
+        params = params.mapKeys { "effects_adjust_${it.key}" },
+        paramTracks = tracks.mapKeys { "effects_adjust_${it.key}" }
+    )
+
+    @Test
+    fun englishAliasesMapToSameEffects() {
+        // Sensus 21 template: nama Inggris tidak boleh jatuh unsupported.
+        assertEquals(CcEffectKind.RADIAL, capCutEffectKind("Magnifying Glass"))
+        assertEquals(CcEffectKind.PULSE, capCutEffectKind("Screen Pulse"))
+        assertEquals(CcEffectKind.RIPPLE, capCutEffectKind("Ripple"))
+        assertEquals(CcEffectKind.BLUR_DIR, capCutEffectKind("Oblique Blur"))
+        assertEquals(CcEffectKind.SWIRL, capCutEffectKind("Spinning Space"))
+        assertEquals(CcEffectKind.SHARPEN, capCutEffectKind("Smart Sharpen"))
+        assertEquals(CcEffectKind.CHROMATIC, capCutEffectKind("Kabur Krom"))
+        // Kelas tak tertiru tetap null supaya dilabeli per template.
+        assertNull(capCutEffectKind("Electro Border"))
+        assertNull(capCutEffectKind("Astral 2"))
+        assertNull(capCutEffectKind("Kilauan"))
+        assertNull(capCutEffectKind("Gempa Matahari"))
+    }
+
+    @Test
+    fun effectParamsFollowDraftKeyframes() {
+        // Ritme: zoom dari waveform keyframe, bukan sinus bebas.
+        val ritme = effect(
+            "Ritme Layar",
+            mapOf("intensity" to -0.2f, "size" to 0.104f),
+            mapOf(
+                "intensity" to CcTrack(
+                    listOf(
+                        CcKeyframe(0L, -0.2f, "Line"),
+                        CcKeyframe(1_000_000L, 0.8f, "Line")
+                    )
+                )
+            )
+        )
+        val zoom0 = capCutEffectParams(ritme, 0L)[0]
+        val zoom1 = capCutEffectParams(ritme, 1_000_000L)[0]
+        assertTrue(zoom0 < 1f)
+        assertTrue(zoom1 > 1.03f)
+
+        // Ruang Berputar: rotate statis raksasa (template 254) di-clamp,
+        // tidak menghancurkan frame.
+        val ruang = effect(
+            "Ruang berputar",
+            mapOf("rotate" to 17.453f, "distortion" to 1f, "size" to 1f)
+        )
+        assertEquals(0.35f, capCutEffectParams(ruang, 0L)[0], 0.001f)
+        val ruangNeg = effect(
+            "Ruang berputar",
+            mapOf("rotate" to -20.912f, "distortion" to 1f, "size" to 1f)
+        )
+        assertEquals(-0.35f, capCutEffectParams(ruangNeg, 0L)[0], 0.001f)
+
+        // Peregangan: distortion negatif besar (template 267) = bersih
+        // di referensi, jadi kekuatan 0; distortion normal 0,16 jalan.
+        val stretchNeg = effect(
+            "Peregangan Piksel", mapOf("distortion" to -6.136f)
+        )
+        assertEquals(0f, capCutEffectParams(stretchNeg, 0L)[2], 0.001f)
+        val stretch = effect(
+            "Peregangan Piksel", mapOf("distortion" to 0.16f)
+        )
+        assertEquals(0.352f, capCutEffectParams(stretch, 0L)[2], 0.001f)
+
+        // Pantulan: kekuatan dari range, sumbu dari shift.
+        val pantulan = effect(
+            "Pantulan Segala Arah",
+            mapOf(
+                "horizontal_shift" to 0.56f, "vertical_shift" to 0.5f,
+                "range" to 1f, "rotate" to 1f
+            )
+        )
+        val pp = capCutEffectParams(pantulan, 0L)
+        assertEquals(0.56f, pp[0], 0.001f)
+        assertEquals(0.3f, pp[2], 0.001f)
+
+        // Guncang: amplitudo sebanding intensity.
+        val guncangKecil = effect(
+            "Guncang", mapOf("intensity" to 0.05f, "speed" to 1f)
+        )
+        val guncangBesar = effect(
+            "Guncang", mapOf("intensity" to 0.1f, "speed" to 1f)
+        )
+        assertTrue(
+            capCutEffectParams(guncangBesar, 0L)[0] >
+                capCutEffectParams(guncangKecil, 0L)[0] * 1.9f
+        )
+
+        // Kabur Miring: arah dari rotate, blur 0 = identitas.
+        val kabur = effect(
+            "Kabur Miring", mapOf("blur" to 0.5f, "rotate" to 0.25f)
+        )
+        val kp = capCutEffectParams(kabur, 0L)
+        assertEquals(0.5f, kp[0], 0.001f)
+        assertEquals(0.25f, kp[1], 0.001f)
+
+        // Lensa Pembesar memakai range, bukan intensity yang kosong.
+        val lensa = effect("Lensa Pembesar", mapOf("range" to 0.17f))
+        assertTrue(capCutEffectParams(lensa, 0L)[2] > 0.3f)
+    }
+
     @Test
     fun blendNames() {
         assertEquals(CcBlend.SCREEN, capCutBlend("Filter"))

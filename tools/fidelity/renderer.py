@@ -50,6 +50,10 @@ DEFAULT_OPTS = {
     "tex_size": "target", "held": "ignore", "ma": False, "z_float": False,
     "extra_shapes": False, "copies": False, "clips": False,
     "matrix_top": False, "prelude_yflip": False, "flip_pipeline": False,
+    # v063: sdf outline per-frame + stroke band, poly contours/track,
+    # copies, clips, held, blend fallback shader, warna fill track.
+    "v063": False, "gradient_flip": False, "blend_force_shader": False,
+    "held_mode": None,
 }
 
 
@@ -190,9 +194,9 @@ def parse_layer(index, l, ctx, depth):
     kind_name = l.get("kind") or "shape"
     effects = [e for e in (parse_effect(e, ctx)
                            for e in l.get("effects") or []) if e]
-    if l.get("copies") and not opts["copies"]:
+    if l.get("copies") and not (opts["copies"] or opts["v063"]):
         ctx.features.add("copies")
-    if l.get("clips") and not opts["clips"]:
+    if l.get("clips") and not (opts["clips"] or opts["v063"]):
         ctx.features.add("clips")
     prelude = {}
     for name, raw in (l.get("prelude") or {}).items():
@@ -209,20 +213,32 @@ def parse_layer(index, l, ctx, depth):
     layer = {
         "index": index, "start": l.get("start") or 0,
         "stop": l.get("stop") or 0, "pinned": bool(l.get("pinnedLast")),
-        "z": (l.get("z") or 0) if opts["z_float"] else int(l.get("z") or 0),
+        "z": (l.get("z") if isinstance(l.get("z"), (int, float)) else 0)
+             if opts["z_float"] else
+             int(l.get("z") if isinstance(l.get("z"), (int, float)) else 0),
+        "z_pv": parse_param_value("float", l.get("z"))
+                if opts["v063"] else None,
         "blending": l.get("blending") or "normal",
-        "blend_shader": l.get("blendShader") or None,
+        "blend_shader": None if opts.get("blend_no_shader")
+                        else (l.get("blendShader") or None),
         "opacity": parse_param_value("float", l.get("opacity")),
         "prelude": prelude, "effects": effects,
         "layer_width": float(layer_size[0]) if layer_size is not None else 0.0,
         "layer_height": float(layer_size[1]) if layer_size is not None else 0.0,
-        "copies": l.get("copies") if opts["copies"] else None,
-        "clips": l.get("clips") or [] if opts["clips"] else [],
+        "copies": l.get("copies") if (opts["copies"] or opts["v063"]) else None,
+        "clips": [parse_layer(j, cl, ctx, depth + 1)
+                  for j, cl in enumerate(l.get("clips") or [])]
+                 if opts["v063"] else
+                 (l.get("clips") or [] if opts["clips"] else []),
         "held": None, "shape": ".rect", "radius": 0.0, "fill": "none",
         "slot_index": -1, "asset_file": None, "media_w": 0, "media_h": 0,
         "media_fill": "fill", "fill_color": None, "gradient": None,
         "stroke_color": None, "stroke_size": 0.0, "embed": None,
         "text": None, "poly": None, "sdf": None, "drawing": None,
+        "fill_color_pv": None, "stroke_color_pv": None,
+        "layer_size_pv": parse_param_value(
+            "vec2", (l.get("prelude") or {}).get("acLayerSize"))
+            if opts["v063"] else None,
         "times_ms": None, "media_kind": None,
     }
     content = l.get("content")
@@ -234,7 +250,7 @@ def parse_layer(index, l, ctx, depth):
         layer["kind"] = "embed"
         layer["embed"] = parse_scene(content["scene"], ctx, depth + 1)
         if content.get("held"):
-            if opts["held"] != "ignore":
+            if opts["held"] != "ignore" or opts["v063"]:
                 held = content["held"]
                 layer["held"] = held if isinstance(held, list) else \
                     parse_param_value("vec4", held)
@@ -276,6 +292,8 @@ def parse_layer(index, l, ctx, depth):
         layer["text"] = {
             "text": text, "align": entry.get("align") or "center",
             "fill": color_rgba(content.get("fillColor")) or (255, 255, 255, 1.0),
+            "fill_pv": parse_param_value("vec4", content.get("fillColor"))
+                       if opts["v063"] else None,
             "stroke": color_rgba(content.get("strokeColor")),
             "box": box, "rect": rect or box,
             "layer_w_px": float(layer_size[0]) if layer_size is not None else 0,
@@ -285,6 +303,8 @@ def parse_layer(index, l, ctx, depth):
         return layer
 
     if kind_name == "drawing":
+        if not content or content.get("empty"):
+            return None  # drawing kosong: memang tidak menggambar apa pun
         if not opts["extra_shapes"]:
             ctx.features.add("drawing")
             return None
@@ -300,7 +320,8 @@ def parse_layer(index, l, ctx, depth):
     layer["kind"] = "shape"
     layer["shape"] = content.get("shape") or ".rect"
     if layer["shape"] not in KNOWN_SHAPES:
-        if opts["extra_shapes"] and layer["shape"] in ("poly", "sdf"):
+        if (opts["extra_shapes"] or opts["v063"]) and \
+                layer["shape"] in ("poly", "sdf"):
             layer["poly"] = content.get("points") or content.get("poly")
             layer["sdf"] = content.get("sdf") or content
         else:
@@ -349,6 +370,9 @@ def parse_layer(index, l, ctx, depth):
     elif fill_name == "color":
         layer["fill"] = "color"
         layer["fill_color"] = color_rgba(content.get("fillColor"))
+        if opts["v063"]:
+            layer["fill_color_pv"] = parse_param_value(
+                "vec4", content.get("fillColor"))
     elif fill_name == "gradient":
         g = content.get("gradient")
         if not g:
@@ -367,8 +391,18 @@ def parse_layer(index, l, ctx, depth):
         return None
     if content.get("stroke"):
         layer["stroke_color"] = color_rgba(content["stroke"].get("color"))
-        layer["stroke_size"] = content["stroke"].get("size") or 0
-    layer["radius"] = content.get("radius") or 0
+        size_raw = content["stroke"].get("size")
+        layer["stroke_size"] = size_raw if isinstance(
+            size_raw, (int, float)) else 0
+        if opts["v063"]:
+            layer["stroke_size_pv"] = parse_param_value("float", size_raw)
+        if opts["v063"]:
+            layer["stroke_color_pv"] = parse_param_value(
+                "vec4", content["stroke"].get("color"))
+    radius_raw = content.get("radius")
+    layer["radius"] = radius_raw if isinstance(radius_raw, (int, float)) else 0
+    if opts["v063"]:
+        layer["radius_pv"] = parse_param_value("float", radius_raw)
     if layer["fill"] == "none" and layer["stroke_size"] <= 0:
         return None
     return layer
@@ -434,6 +468,8 @@ def load_template(cache_dir, tid):
                         pass
             if c.get("scene"):
                 walk(c["scene"])
+            for cl in layer.get("clips") or []:
+                walk({"layers": [cl]})
 
     walk(scene["root"])
     live_text = None
@@ -533,6 +569,71 @@ def image_premult(img):
         arr = np.dstack([arr, np.full(arr.shape[:2], 255.0)])
     arr[..., :3] *= arr[..., 3:4] / 255
     return arr
+
+
+def color_at(pv, rel, tracks, fallback):
+    """Warna [r,g,b,a] konstan/track -> tuple (R,G,B 0..255, a 0..1)."""
+    if pv is None:
+        return fallback
+    v = pv.at(rel, tracks)
+    return (float(min(1, max(0, v[0]))) * 255,
+            float(min(1, max(0, v[1]))) * 255,
+            float(min(1, max(0, v[2]))) * 255,
+            float(min(1, max(0, v[3]))))
+
+
+def compose_affine(outer, inner):
+    a, b, tx, c, d, ty = outer
+    e, f, gx, h, i, gy = inner
+    return (a * e + b * h, a * f + b * i, a * gx + b * gy + tx,
+            c * e + d * h, c * f + d * i, c * gx + d * gy + ty)
+
+
+def copy_affine(layer, vals, rel=0, tracks=None):
+    """Matriks copy (24 float) -> affine unit layer -> unit layer.
+
+    vals[0:16] mat4 row-major memetakan koordinat lokal ternormalisasi
+    berpusat (X=u-0.5, Y=0.5-v, y ke atas) ke offset piksel dari pusat
+    layer; vals[16] alpha copy; vals[20:24] warna RGBA.
+    """
+    lw, lh = layer_size_at(layer, rel, tracks)
+    a, b, tx = vals[0], vals[1], vals[3]
+    c, d, ty = vals[4], vals[5], vals[7]
+    return (a / lw, -b / lw, tx / lw + 0.5 - a / (2 * lw) + b / (2 * lw),
+            -c / lh, d / lh, 0.5 - ty / lh + c / (2 * lh) - d / (2 * lh))
+
+
+def layer_size_at(layer, rel, tracks):
+    pv = layer.get("layer_size_pv")
+    if pv is not None:
+        v = pv.at(rel, tracks)
+        if v[0] > 0:
+            return float(v[0]), float(v[1]) if v[1] > 0 else float(v[0])
+    lw = layer["layer_width"] or 1.0
+    return lw, layer["layer_height"] or lw
+
+
+def stroke_size_at(layer, rel, tracks):
+    pv = layer.get("stroke_size_pv")
+    if pv is not None:
+        return max(0.0, pv.scalar(rel, tracks))
+    return layer["stroke_size"]
+
+
+def poly_points_at(layer, rel, tracks):
+    """Titik poly per frame: list statis atau track stride vec4Count*4."""
+    poly = layer["poly"] or {}
+    pts = poly.get("points")
+    if isinstance(pts, dict):
+        pv = parse_param_value("vec4", pts)
+        stride = pts.get("s") or 4
+        if pv is None or tracks is None:
+            return []
+        idx = pv.track[0] + max(0, rel) * stride
+        idx = min(idx, max(0, len(tracks) - stride))
+        return [float(x) for x in tracks[idx:idx + stride]]
+    return [float(x or 0) for x in (pts or [])]
+
 
 
 class Engine:
@@ -727,8 +828,12 @@ void main() {
         comp = self.acquire(backing_w, backing_h)
         self.clear(comp, scene["bg"])
         pixel_scale = out_w / max(1, scene["width"])
-        ordered = sorted(scene["layers"],
-                         key=lambda l: (l["pinned"], l["z"], l["index"]))
+        def order_key(l):
+            z = l["z"]
+            if self.opts["v063"] and l.get("z_pv") is not None:
+                z = l["z_pv"].scalar(max(0, frame - l["start"]), tracks)
+            return (l["pinned"], z, l["index"])
+        ordered = sorted(scene["layers"], key=order_key)
         for layer in ordered:
             if not (frame >= layer["start"] and
                     (layer["stop"] <= layer["start"]
@@ -744,10 +849,20 @@ void main() {
                 images, tracks)
             if content is None:
                 continue
+            clip_mask = None
+            if self.opts["v063"] and layer.get("clips"):
+                # Mask clips = alpha bentuk induk sebelum efek (efek
+                # glass fill=0 mengganti isi dengan refraksi comp).
+                clip_mask = self.copy_target(content)
             for effect in layer["effects"]:
                 content = self.apply_effect(
                     effect, content, comp, layer, rel, tracks, od,
                     backing_w, backing_h, pixel_scale, out_w, out_h, scene)
+            if clip_mask is not None:
+                content = self.apply_clips(
+                    layer, content, clip_mask, rel, scene, od, backing_w,
+                    backing_h, out_w, out_h, images, tracks, pixel_scale)
+                self.release(clip_mask)
             comp = self.composite(
                 content, comp, layer, rel, tracks, od, backing_w, backing_h,
                 pixel_scale, out_w, out_h, opacity, scene)
@@ -761,6 +876,10 @@ void main() {
 
     def render_layer_content(self, layer, rel, scene, od, backing_w,
                              backing_h, out_w, out_h, images, tracks):
+        if self.opts["v063"] and layer.get("copies"):
+            return self.render_copies(
+                layer, rel, scene, od, backing_w, backing_h, out_w, out_h,
+                images, tracks)
         target = self.acquire(backing_w, backing_h)
         self.clear(target, None)
         affine = self.layer_affine(layer, rel, tracks)
@@ -783,10 +902,11 @@ void main() {
             positions, uvs = [], []
             for u, v in [(0, 0), (1, 0), (0, 1), (1, 1)]:
                 lu, lv, cu, cv = u, v, u, v
-                if held and self.opts["held"] == "uv":
+                held_mode = self.opts.get("held_mode") or self.opts["held"]
+                if held and held_mode == "uv":
                     cu = held[0] + u * held[2]
                     cv = held[1] + v * held[3]
-                elif held and self.opts["held"] == "quad":
+                elif held and held_mode == "quad":
                     lu = held[0] + u * held[2]
                     lv = held[1] + v * held[3]
                 nx = affine[0] * lu + affine[1] * lv + affine[2]
@@ -847,6 +967,213 @@ void main() {
                            .astype(np.uint8))
         return target
 
+
+    # ------------------------------------------------------------ v063
+    FS_BLEND = """
+precision mediump float;
+varying vec2 v_uv;
+uniform sampler2D uSrc;
+uniform sampler2D uDst;
+uniform int uMode;
+uniform float uOpacity;
+vec3 blendRgb(vec3 b, vec3 s) {
+  if (uMode == 1) return 1.0 - (1.0 - b) * (1.0 - s);            // screen
+  if (uMode == 2) return b * s;                                   // multiply
+  if (uMode == 3) return mix(2.0*b*s, 1.0-2.0*(1.0-b)*(1.0-s),
+                             step(vec3(0.5), b));                       // overlay
+  if (uMode == 4) return min(b, s);                               // darken
+  if (uMode == 5) return max(b, s);                               // lighten
+  if (uMode == 6) return abs(b - s);                              // diff
+  if (uMode == 7) return b + s - 2.0*b*s;                         // exclusion
+  if (uMode == 8) return clamp(b + s, 0.0, 1.0);                  // linear-dodge
+  if (uMode == 9) return clamp(b + s - 1.0, 0.0, 1.0);            // subtract
+  if (uMode == 10) return mix(1.0-2.0*(1.0-b)*(1.0-s), 2.0*b*s,
+                              step(s, vec3(0.5)));                      // hard-light
+  if (uMode == 11) {                                              // soft-light
+    vec3 d = mix(((16.0*b-12.0)*b+4.0)*b, sqrt(b), step(vec3(0.25), b));
+    return mix(b-(1.0-2.0*s)*b*(1.0-b), b+(2.0*s-1.0)*(d-b),
+               step(vec3(0.5), s));
+  }
+  if (uMode == 12) return clamp(b / max(1.0 - s, 0.001), 0.0, 1.0); // color-dodge
+  if (uMode == 13) return mix(2.0*b*s, 1.0-2.0*(1.0-b)*(1.0-s),
+                              step(vec3(0.5), s));                      // soft-overlay~hard
+  return s;
+}
+float lum(vec3 c) { return dot(c, vec3(0.3, 0.59, 0.11)); }
+vec3 clipColor(vec3 c) {
+  float l = lum(c); float n = min(min(c.r, c.g), c.b);
+  float x = max(max(c.r, c.g), c.b);
+  if (n < 0.0) c = l + (c - l) * l / max(l - n, 0.001);
+  if (x > 1.0) c = l + (c - l) * (1.0 - l) / max(x - l, 0.001);
+  return c;
+}
+vec3 setLum(vec3 c, float l) { return clipColor(c + (l - lum(c))); }
+float sat(vec3 c) { return max(max(c.r,c.g),c.b) - min(min(c.r,c.g),c.b); }
+vec3 setSat(vec3 c, float s) {
+  float mn = min(min(c.r, c.g), c.b); float mx = max(max(c.r, c.g), c.b);
+  if (mx <= mn) return vec3(0.0);
+  return (c - mn) * s / (mx - mn);
+}
+void main() {
+  vec4 src = texture2D(uSrc, v_uv) * uOpacity;
+  vec4 dst = texture2D(uDst, v_uv);
+  vec3 cs = src.a > 0.001 ? src.rgb / src.a : vec3(0.0);
+  vec3 cb = dst.a > 0.001 ? dst.rgb / dst.a : vec3(0.0);
+  vec3 blended;
+  if (uMode == 14) blended = setLum(setSat(cs, sat(cb)), lum(cb));       // hue
+  else if (uMode == 15) blended = setLum(setSat(cb, sat(cs)), lum(cb));  // saturation
+  else if (uMode == 16) blended = setLum(cs, lum(cb));                   // color
+  else if (uMode == 17) blended = setLum(cb, lum(cs));                   // luminance
+  else if (uMode == 18) blended = lum(cs) > lum(cb) ? cs : cb;           // lighter-color
+  else if (uMode == 19) blended = lum(cs) < lum(cb) ? cs : cb;           // darker-color
+  else blended = blendRgb(cb, cs);
+  vec3 co = src.a * (1.0 - dst.a) * cs + src.a * dst.a * blended
+          + (1.0 - src.a) * dst.rgb;
+  gl_FragColor = vec4(co, src.a + dst.a * (1.0 - src.a));
+}"""
+    BLEND_MODES = {"screen": 1, "multiply": 2, "overlay": 3, "darken": 4,
+                   "lighten": 5, "diff": 6, "difference": 6,
+                   "exclusion": 7, "linear-dodge": 8, "add": 8,
+                   "subtract": 9, "hard-light": 10, "soft-light": 11,
+                   "color-dodge": 12, "soft-overlay": 13, "hue": 14,
+                   "saturation": 15, "color": 16, "luminance": 17,
+                   "lighter-color": 18, "darker-color": 19}
+    FS_CLIP = """
+precision mediump float;
+varying vec2 v_uv;
+uniform sampler2D uSrc;
+uniform sampler2D uMask;
+void main() {
+  vec4 src = texture2D(uSrc, v_uv);
+  float m = texture2D(uMask, v_uv).a;
+  gl_FragColor = src * m;
+}"""
+
+    def blend_program(self):
+        if not hasattr(self, "_blend_prog"):
+            self._blend_prog = self.build_program(self.vs_full, self.FS_BLEND)
+            self._clip_prog = self.build_program(self.vs_full, self.FS_CLIP)
+        return self._blend_prog
+
+    def render_copies(self, layer, rel, scene, od, backing_w, backing_h,
+                      out_w, out_h, images, tracks):
+        """Copies: isi layer digambar count kali dgn matriks+alpha+warna
+        per copy, digabung, lalu efek layer sekali di render_scene."""
+        cp = layer["copies"] or {}
+        count = int(cp.get("count") or 0)
+        data = cp.get("data")
+        vals = None
+        if isinstance(data, list):
+            vals = np.asarray(data, dtype=np.float64)
+        elif isinstance(data, dict) and tracks is not None:
+            t, s = data.get("t") or 0, data.get("s") or count * 24
+            idx = min(t + max(0, rel) * s, max(0, len(tracks) - s))
+            vals = np.asarray(tracks[idx:idx + count * 24], dtype=np.float64)
+        merged = self.acquire(backing_w, backing_h)
+        self.clear(merged, None)
+        if vals is None or count <= 0:
+            return merged
+        base_affine = self.layer_affine(layer, rel, tracks)
+        sub_layer = dict(layer)
+        sub_layer["copies"] = None
+        for i in range(count):
+            v = vals[i * 24:(i + 1) * 24]
+            if len(v) < 24:
+                break
+            alpha = float(v[16]) * float(v[23])
+            if alpha <= 0.001:
+                continue
+            affine = compose_affine(base_affine, copy_affine(layer, v, rel, tracks))
+            sub = self.render_content_affine(
+                sub_layer, rel, scene, od, backing_w, backing_h, out_w,
+                out_h, images, tracks, affine)
+            if sub is None:
+                continue
+            self.bind(merged)
+            gl.glEnable(gl.GL_BLEND)
+            gl.glBlendFunc(gl.GL_ONE, gl.GL_ONE_MINUS_SRC_ALPHA)
+            # Tint warna copy lewat blit opacity saja tidak cukup untuk
+            # RGB; warna copy di katalog hampir selalu putih, alpha yang
+            # menentukan. Tint RGB diterapkan di raster bila perlu.
+            self.draw_blit(self.blit_program, sub, (0, 0, 1, 1),
+                           min(1.0, alpha))
+            gl.glDisable(gl.GL_BLEND)
+            self.release(sub)
+        return merged
+
+    def render_content_affine(self, layer, rel, scene, od, backing_w,
+                              backing_h, out_w, out_h, images, tracks,
+                              affine):
+        """render_layer_content dengan affine pengganti (untuk copies)."""
+        if layer["kind"] == "embed":
+            # Embed copies: pakai jalur embed biasa lalu abaikan affine
+            # copy (jarang; dicatat sebagai aproksimasi).
+            return self.render_layer_content(
+                layer, rel, scene, od, backing_w, backing_h, out_w, out_h,
+                images, tracks)
+        target = self.acquire(backing_w, backing_h)
+        self.clear(target, None)
+        arr = self.raster_content(layer, affine, od, backing_w, backing_h,
+                                  images, rel, tracks)
+        if arr is None:
+            self.release(target)
+            return None
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, 0)
+        gl.glActiveTexture(gl.GL_TEXTURE0)
+        gl.glBindTexture(gl.GL_TEXTURE_2D, target["tex"])
+        gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 1)
+        if self.opts.get("flip_pipeline"):
+            arr = arr[::-1]
+        gl.glTexSubImage2D(gl.GL_TEXTURE_2D, 0, 0, 0, backing_w, backing_h,
+                           gl.GL_RGBA, gl.GL_UNSIGNED_BYTE,
+                           np.clip(np.ascontiguousarray(arr), 0, 255)
+                           .astype(np.uint8))
+        return target
+
+    def apply_clips(self, layer, content, mask, rel, scene, od, backing_w,
+                    backing_h, out_w, out_h, images, tracks, pixel_scale):
+        """Clips: layer anak digambar di dalam bentuk layer induk
+        (alpha isi induk = mask), sebelum efek induk."""
+        self.blend_program()
+        for clip in layer["clips"]:
+            if clip is None:
+                continue
+            if not (rel >= clip["start"] and
+                    (clip["stop"] <= clip["start"] or rel < clip["stop"])):
+                continue
+            crel = rel - clip["start"]
+            sub = self.render_layer_content(
+                clip, crel, scene, od, backing_w, backing_h, out_w, out_h,
+                images, tracks)
+            if sub is None:
+                continue
+            for effect in clip["effects"]:
+                sub = self.apply_effect(
+                    effect, sub, content, clip, crel, tracks, od,
+                    backing_w, backing_h, pixel_scale, out_w, out_h, scene)
+            clipped = self.acquire(backing_w, backing_h)
+            self.bind(clipped)
+            gl.glDisable(gl.GL_BLEND)
+            prog = self._clip_prog
+            gl.glUseProgram(prog["prog"])
+            gl.glActiveTexture(gl.GL_TEXTURE0)
+            gl.glBindTexture(gl.GL_TEXTURE_2D, sub["tex"])
+            gl.glUniform1i(prog["uniforms"]["uSrc"][0], 0)
+            gl.glActiveTexture(gl.GL_TEXTURE1)
+            gl.glBindTexture(gl.GL_TEXTURE_2D, mask["tex"])
+            gl.glUniform1i(prog["uniforms"]["uMask"][0], 1)
+            self.draw_fullscreen(prog)
+            self.bind(content)
+            gl.glEnable(gl.GL_BLEND)
+            gl.glBlendFunc(gl.GL_ONE, gl.GL_ONE_MINUS_SRC_ALPHA)
+            opacity = min(1.0, max(0.0, clip["opacity"].scalar(crel, tracks))) \
+                if clip["opacity"] else 1.0
+            self.draw_blit(self.blit_program, clipped, (0, 0, 1, 1), opacity)
+            gl.glDisable(gl.GL_BLEND)
+            self.release(sub)
+            self.release(clipped)
+        return content
+
     # ------------------------------------------------------------ raster
     def local_coords(self, affine, od, backing_w, backing_h):
         """Koordinat lokal layer (u,v) per piksel backing + mask bentuk."""
@@ -866,7 +1193,11 @@ void main() {
         if shape == ".circle":
             return ((u - 0.5) ** 2 + (v - 0.5) ** 2) <= 0.25
         if shape == ".roundrect":
-            ru = min(0.5, max(0.0, layer["radius"] / layer["layer_width"])) \
+            radius = layer["radius"]
+            if layer.get("radius_pv") is not None:
+                radius = layer["radius_pv"].scalar(
+                    layer.get("_rel", 0), layer.get("_tracks"))
+            ru = min(0.5, max(0.0, radius / layer["layer_width"])) \
                 if layer["layer_width"] > 0 else 0.05
             # SDF rounded rect satuan.
             qx = np.abs(u - 0.5) - (0.5 - ru)
@@ -877,6 +1208,8 @@ void main() {
         if shape == "poly" and layer["poly"]:
             # points: koordinat piksel layer berpusat di 0, y ke atas.
             pts = layer["poly"].get("points") or []
+            if not isinstance(pts, list):
+                pts = []
             lw = layer["layer_width"] or 1
             lh = layer.get("layer_height") or lw
             flat = []
@@ -900,12 +1233,18 @@ void main() {
         u, v = self.local_coords(affine, od, backing_w, backing_h)
         if u is None:
             return np.zeros((backing_h, backing_w, 4))
+        layer["_rel"], layer["_tracks"] = rel, tracks
         out = np.zeros((backing_h, backing_w, 4), dtype=np.float64)
+
+        if self.opts["v063"] and layer["shape"] == "sdf":
+            return self.raster_sdf(layer, u, v, images, rel, tracks)
+        if self.opts["v063"] and layer["shape"] == "poly":
+            return self.raster_poly(layer, u, v, images, rel, tracks)
 
         if layer["kind"] == "text":
             spec = layer["text"]
-            glyph = program_image(self.live_text, spec["program"],
-                                  spec["fill"])
+            fill = color_at(spec.get("fill_pv"), rel, tracks, spec["fill"])
+            glyph = program_image(self.live_text, spec["program"], fill)
             if glyph is not None and spec["parts"]:
                 for part in spec["parts"]:
                     rotation = offset_y = 0.0
@@ -984,8 +1323,10 @@ void main() {
                     h_frac = src_aspect / aspect
                     sv = (1 - h_frac) / 2 + v * h_frac
             out = sample_bilinear(src_img, su, sv) * mask[..., None]
-        elif layer["fill"] == "color" and layer["fill_color"]:
-            col = layer["fill_color"]
+        elif layer["fill"] == "color" and (layer["fill_color"] or
+                                            layer.get("fill_color_pv")):
+            col = color_at(layer.get("fill_color_pv"), rel, tracks,
+                           layer["fill_color"])
             rgba = np.array([col[0] * col[3], col[1] * col[3],
                              col[2] * col[3], col[3] * 255])
             if layer["shape"] == "sdf" and layer.get("sdf"):
@@ -1011,6 +1352,8 @@ void main() {
                 out = rgba * mask[..., None]
         elif layer["fill"] == "gradient" and layer["gradient"]:
             g = layer["gradient"]
+            if self.opts.get("gradient_flip"):
+                v = 1.0 - v
             if g["type"] == "radial":
                 ccx = (g["start"][0] + g["end"][0]) / 2
                 ccy = (g["start"][1] + g["end"][1]) / 2
@@ -1030,15 +1373,192 @@ void main() {
             out = (c0 * (1 - t[..., None]) + c1 * t[..., None]) * \
                 mask[..., None]
         # Stroke: pita di tepi mask (approx).
-        if layer["stroke_size"] > 0 and layer["stroke_color"]:
-            width_unit = layer["stroke_size"] / layer["layer_width"] \
+        if stroke_size_at(layer, rel, tracks) > 0 and (layer["stroke_color"] or
+                                         layer.get("stroke_color_pv")):
+            width_unit = stroke_size_at(layer, rel, tracks) / layer["layer_width"] \
                 if layer["layer_width"] > 0 else 0.01
             edge = mask & ((u < width_unit) | (u > 1 - width_unit) |
                            (v < width_unit) | (v > 1 - width_unit))
-            col = layer["stroke_color"]
+            col = color_at(layer.get("stroke_color_pv"), rel, tracks,
+                           layer["stroke_color"])
             rgba = np.array([col[0] * col[3], col[1] * col[3],
                              col[2] * col[3], col[3] * 255])
             out = np.where(edge[..., None], rgba, out)
+        return out
+
+
+    def raster_sdf(self, layer, u, v, images, rel, tracks):
+        """SDF outline: gambar grayscale = signed distance, 128 di tepi,
+        <128 di dalam, >128 di luar, jangkauan reach piksel layer.
+        files[frameFile[rel]] = outline frame itu; box [x,y,w,h] piksel
+        layer berpusat y-ke-atas (statis atau track). Fill = alpha di
+        dalam tepi; stroke = pita selebar stroke_size di sekitar tepi."""
+        sdf = layer["sdf"] or {}
+        files = sdf.get("files") or []
+        if not files:
+            return np.zeros(u.shape + (4,))
+        frame_file = sdf.get("frameFile")
+        idx = 0
+        if frame_file:
+            idx = int(frame_file[min(max(0, rel), len(frame_file) - 1)])
+        idx = min(max(0, idx), len(files) - 1)
+        outline = images.get(files[idx])
+        if outline is None:
+            return np.zeros(u.shape + (4,))
+        box_raw = sdf.get("box")
+        if isinstance(box_raw, dict):
+            box = list(parse_param_value("vec4", box_raw).at(rel, tracks))
+        else:
+            box = list(box_raw or [0, 0, 1, 1])
+        if box[2] <= 0 or box[3] <= 0 or abs(box[0]) > 1e6:
+            return np.zeros(u.shape + (4,))
+        lw, lh = layer_size_at(layer, rel, tracks)
+        x_px = (u - 0.5) * lw
+        y_px = (0.5 - v) * lh
+        iu = (x_px - box[0]) / box[2]
+        iv = 1.0 - (y_px - box[1]) / box[3]
+        if files[idx] not in self.image_cache:
+            self.image_cache[files[idx]] = image_premult(outline)
+        gray = sample_bilinear(self.image_cache[files[idx]], iu, iv)[..., 0]
+        # Di luar box outline = jauh di luar bentuk.
+        outside = (iu < 0) | (iu > 1) | (iv < 0) | (iv > 1)
+        gray = np.where(outside, 255.0, gray)
+        reach = float(sdf.get("reach") or 8.0)
+        dist = (128.0 - gray) / 127.0 * reach  # >0 di dalam, piksel layer
+        aa = max(box[2] / max(1, outline.width),
+                 box[3] / max(1, outline.height), 0.5)
+        out = np.zeros(u.shape + (4,))
+        if layer["fill"] == "color":
+            col = color_at(layer.get("fill_color_pv"), rel, tracks,
+                           layer["fill_color"])
+            if col:
+                alpha = np.clip(0.5 + dist / aa, 0, 1) * col[3]
+                out[..., 0] = col[0] * alpha
+                out[..., 1] = col[1] * alpha
+                out[..., 2] = col[2] * alpha
+                out[..., 3] = alpha * 255
+        elif layer["fill"] == "gradient" and layer["gradient"]:
+            g = layer["gradient"]
+            dx, dy = g["end"][0] - g["start"][0], g["end"][1] - g["start"][1]
+            denom = dx * dx + dy * dy or 1.0
+            t = np.clip(((u - g["start"][0]) * dx +
+                         (v - g["start"][1]) * dy) / denom, 0, 1)
+            c0 = np.array(g["start_color"][:3] + (g["start_color"][3] * 255,))
+            c1 = np.array(g["end_color"][:3] + (g["end_color"][3] * 255,))
+            c0[:3] *= g["start_color"][3]
+            c1[:3] *= g["end_color"][3]
+            alpha = np.clip(0.5 + dist / aa, 0, 1)
+            out = (c0 * (1 - t[..., None]) + c1 * t[..., None]) * \
+                alpha[..., None]
+        if stroke_size_at(layer, rel, tracks) > 0:
+            col = color_at(layer.get("stroke_color_pv"), rel, tracks,
+                           layer["stroke_color"])
+            if col:
+                half = stroke_size_at(layer, rel, tracks) / 2.0
+                alpha = np.clip(0.5 + (half - np.abs(dist)) / aa, 0, 1) \
+                    * col[3]
+                src = np.zeros_like(out)
+                src[..., 0] = col[0] * alpha
+                src[..., 1] = col[1] * alpha
+                src[..., 2] = col[2] * alpha
+                src[..., 3] = alpha * 255
+                out = src + out * (1 - src[..., 3:4] / 255)
+        return out
+
+    def raster_poly(self, layer, u, v, images, rel, tracks):
+        """Poly: contours [{base,count,closed,mode}] atas points piksel
+        layer berpusat y-ke-atas (statis/track per frame). Fill even-odd
+        kontur tertutup; stroke jarak ke segmen semua kontur."""
+        poly = layer["poly"] or {}
+        pts = poly_points_at(layer, rel, tracks)
+        contours = poly.get("contours") or []
+        lw, lh = layer_size_at(layer, rel, tracks)
+        x_px = (u - 0.5) * lw
+        y_px = (0.5 - v) * lh
+        out = np.zeros(u.shape + (4,))
+        if not contours and len(pts) >= 6:
+            contours = [{"base": 0, "count": len(pts) // 2,
+                         "closed": True, "mode": 0}]
+        # Fill
+        if layer["fill"] in ("color", "gradient", "media-slot",
+                             "media-asset"):
+            inside = np.zeros(u.shape, dtype=bool)
+            for cont in contours:
+                if not cont.get("closed"):
+                    continue
+                base, count = cont.get("base") or 0, cont.get("count") or 0
+                ring = [(pts[2 * (base + i)], pts[2 * (base + i) + 1])
+                        for i in range(count)
+                        if 2 * (base + i) + 1 < len(pts)]
+                for i in range(len(ring)):
+                    x1, y1 = ring[i]
+                    x2, y2 = ring[(i + 1) % len(ring)]
+                    cond = ((y1 > y_px) != (y2 > y_px)) & \
+                        (x_px < (x2 - x1) * (y_px - y1) /
+                         (y2 - y1 + 1e-12) + x1)
+                    inside ^= cond
+            if layer["fill"] == "color":
+                col = color_at(layer.get("fill_color_pv"), rel, tracks,
+                               layer["fill_color"])
+                if col:
+                    rgba = np.array([col[0] * col[3], col[1] * col[3],
+                                     col[2] * col[3], col[3] * 255])
+                    out = rgba * inside[..., None]
+            elif layer["fill"] == "gradient" and layer["gradient"]:
+                g = layer["gradient"]
+                dx, dy = g["end"][0] - g["start"][0], \
+                    g["end"][1] - g["start"][1]
+                denom = dx * dx + dy * dy or 1.0
+                t = np.clip(((u - g["start"][0]) * dx +
+                             (v - g["start"][1]) * dy) / denom, 0, 1)
+                c0 = np.array(g["start_color"][:3] +
+                              (g["start_color"][3] * 255,))
+                c1 = np.array(g["end_color"][:3] +
+                              (g["end_color"][3] * 255,))
+                c0[:3] *= g["start_color"][3]
+                c1[:3] *= g["end_color"][3]
+                out = (c0 * (1 - t[..., None]) + c1 * t[..., None]) * \
+                    inside[..., None]
+            elif layer["fill"] in ("media-slot", "media-asset"):
+                img = images.get(layer["asset_file"])
+                if img is not None:
+                    key = (layer["asset_file"], id(img))
+                    if key not in self.image_cache:
+                        self.image_cache[key] = image_premult(img)
+                    out = sample_bilinear(
+                        self.image_cache[key], u, v) * inside[..., None]
+        # Stroke
+        if stroke_size_at(layer, rel, tracks) > 0:
+            col = color_at(layer.get("stroke_color_pv"), rel, tracks,
+                           layer["stroke_color"])
+            if col:
+                dist = np.full(u.shape, 1e9)
+                for cont in contours:
+                    base, count = cont.get("base") or 0, \
+                        cont.get("count") or 0
+                    ring = [(pts[2 * (base + i)], pts[2 * (base + i) + 1])
+                            for i in range(count)
+                            if 2 * (base + i) + 1 < len(pts)]
+                    segs = len(ring) if cont.get("closed") else \
+                        max(0, len(ring) - 1)
+                    for i in range(segs):
+                        x1, y1 = ring[i]
+                        x2, y2 = ring[(i + 1) % len(ring)]
+                        dx, dy = x2 - x1, y2 - y1
+                        denom = dx * dx + dy * dy or 1e-12
+                        t = np.clip(((x_px - x1) * dx +
+                                     (y_px - y1) * dy) / denom, 0, 1)
+                        dist = np.minimum(
+                            dist, np.hypot(x_px - (x1 + t * dx),
+                                           y_px - (y1 + t * dy)))
+                half = stroke_size_at(layer, rel, tracks) / 2.0
+                alpha = np.clip(0.5 + (half - dist), 0, 1) * col[3]
+                src = np.zeros_like(out)
+                src[..., 0] = col[0] * alpha
+                src[..., 1] = col[1] * alpha
+                src[..., 2] = col[2] * alpha
+                src[..., 3] = alpha * 255
+                out = src + out * (1 - src[..., 3:4] / 255)
         return out
 
     def video_frame(self, layer, rel):
@@ -1354,10 +1874,33 @@ void main() {
                     return comp
                 self.release(comp)
                 return out
+        blending = layer["blending"]
+        if self.opts["v063"] and blending in self.BLEND_MODES and \
+                (self.opts.get("blend_force_shader") or
+                 blending not in ("mask", "exclude", "screen", "multiply",
+                                  "linear-dodge", "add", "subtract")):
+            # Mode blend tanpa blendShader asli: shader composite kita,
+            # bukan diam-diam normal.
+            prog = self.blend_program()
+            out = self.acquire(backing_w, backing_h)
+            self.bind(out)
+            gl.glDisable(gl.GL_BLEND)
+            gl.glUseProgram(prog["prog"])
+            gl.glActiveTexture(gl.GL_TEXTURE0)
+            gl.glBindTexture(gl.GL_TEXTURE_2D, content["tex"])
+            gl.glUniform1i(prog["uniforms"]["uSrc"][0], 0)
+            gl.glActiveTexture(gl.GL_TEXTURE1)
+            gl.glBindTexture(gl.GL_TEXTURE_2D, comp["tex"])
+            gl.glUniform1i(prog["uniforms"]["uDst"][0], 1)
+            gl.glUniform1i(prog["uniforms"]["uMode"][0],
+                           self.BLEND_MODES[blending])
+            gl.glUniform1f(prog["uniforms"]["uOpacity"][0], opacity)
+            self.draw_fullscreen(prog)
+            self.release(comp)
+            return out
         self.bind(comp)
         gl.glEnable(gl.GL_BLEND)
         gl.glBlendEquation(gl.GL_FUNC_ADD)
-        blending = layer["blending"]
         if blending == "mask":
             gl.glBlendFunc(gl.GL_ZERO, gl.GL_SRC_ALPHA)
         elif blending == "exclude":

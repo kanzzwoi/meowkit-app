@@ -32,7 +32,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CACHE = os.path.join(HERE, "cache")
 FRACTIONS = [0.08, 0.25, 0.45, 0.65, 0.85, 0.97]
 SPECIAL_TIMES = {"295": [2.5, 5.0, 12.0, 19.0, 21.5, 22.0, 24.8, 25.5,
-                         27.45, 28.0, 28.6]}
+                         27.45, 28.0, 28.6],
+                 "59": [5.0, 5.5, 6.2, 8.0, 17.5, 24.0],
+                 "1811": [9.0, 16.3],
+                 "590": [2.0]}
 
 
 def probe(path):
@@ -70,7 +73,7 @@ def main():
     ap.add_argument("--label", default="baseline")
     ap.add_argument("--opts", default="{}")
     ap.add_argument("--preset", default="v060",
-                    choices=["v052", "v060"])
+                    choices=["v052", "v060", "v063"])
     ap.add_argument("--ids", default="")
     args = ap.parse_args()
     # v052 = semantik aplikasi lama (top-origin, parameter piksel
@@ -81,6 +84,12 @@ def main():
         "prelude_scale": False, "extra_shapes": True,
         "ma": True, "z_float": True,
     }
+    if args.preset == "v063":
+        # Kelas layer v0.6.3: sdf outline per-frame + stroke band,
+        # poly contours/track, copies, clips, blend fallback shader,
+        # warna/z/stroke/radius track. held tetap diabaikan (metadata
+        # rect terlihat; crop UV/quad terbukti jauh lebih buruk).
+        opts["v063"] = True
     opts.update(json.loads(args.opts))
     ids = args.ids.split(",") if args.ids else sorted(
         d for d in os.listdir(CACHE)

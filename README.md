@@ -1,11 +1,33 @@
 # Meowkit (Android)
 
-Aplikasi Android Meowkit v0.6.2 — Kotlin + Jetpack Compose, package `id.meowku.meowkit`.
+Aplikasi Android Meowkit v0.6.3 — Kotlin + Jetpack Compose, package `id.meowku.meowkit`.
 
-Unduh APK: lihat halaman **Releases** repo ini (`meowkit-v0.6.2.apk`), lalu install di HP.
+Unduh APK: lihat halaman **Releases** repo ini (`meowkit-v0.6.3.apk`), lalu install di HP.
 Kalau Android minta izin "install dari sumber tidak dikenal", izinkan untuk browser/file manager yang kamu pakai membuka APK-nya.
 Pengguna v0.2.1/v0.2.2 bisa langsung install menimpa; pengguna v0.2.0 (debug key) harus uninstall dulu.
 
+
+## v0.6.3
+
+- Alight Motion: kelas layer yang sebelumnya hilang kini dirender — bentuk
+  sdf (garis/outline + fill), poly, copies (penggandaan layer), clips (anak
+  di dalam bentuk induk), blend fallback W3C untuk mode tanpa shader blend
+  asli, blendShader fallback, pinnedLast + track z, dan warna fill/stroke,
+  ukuran stroke, radius yang bisa beranimasi. Drawing di katalog semuanya
+  kosong (tidak menggambar apa pun), jadi tidak ada yang hilang di sana.
+- CapCut mode pendekatan diperbaiki dari parameter draft aslinya: alias efek
+  bahasa Inggris (Magnifying Glass, Screen Pulse, Ripple, Oblique Blur,
+  Spinning Space, Smart Sharpen) kini terpetakan; Ruang Berputar, Ritme
+  Layar, Pantulan, Peregangan Piksel, Kaca Pembesar, Kabur Miring, Guncang,
+  dan Riak memakai keyframe intensity/size/rotate/distortion/speed dengan
+  clamp yang terbukti dari frame referensi.
+- Sisa yang belum bisa ditiru tetap dilabeli per template di Detail
+  aplikasi, bukan hilang diam-diam: efek khusus CapCut (Border
+  Elektrik/Electro Border, Astral, Kilauan/Sparkle, Gempa Matahari,
+  Bayangan cahaya, Bermain pendulum, Pemutar 3, dll), LUT/HSL/kurva
+  warna/color wheels, font asli teks, overlay compound, video bawaan
+  template, dan efek AM yang shader-nya tidak disediakan server atau gagal
+  compile di HP. Ini bukan mesin CapCut/Alight Motion asli.
 
 ## v0.6.2
 
@@ -16,7 +38,7 @@ Pengguna v0.2.1/v0.2.2 bisa langsung install menimpa; pengguna v0.2.0 (debug key
 ## Isi aplikasi
 
 - **Tab Beranda** — WebView terkunci ke https://meowkit.zone.id (JavaScript + DOM storage aktif,
-  user-agent ditambah penanda `MeowkitApp/0.6.2`). Unduhan dari web disimpan ke folder
+  user-agent ditambah penanda `MeowkitApp/0.6.3`). Unduhan dari web disimpan ke folder
   **Download** HP, termasuk unduhan blob. Upload file dari galeri didukung.
   Tombol back mundur di WebView dulu, baru keluar aplikasi.
 - **Tab Template** — katalog template viral native dari API
@@ -101,13 +123,14 @@ dirender, dan daftar yang belum didukung — tidak ada yang diam-diam hilang.
   Kalau musik gagal diambil/digabungkan, video tetap jadi tanpa suara dan
   aplikasi memberi tahu.
 
-## Batas v0.4.0 (jujur)
+## Batas (jujur)
 
 - Belum paritas penuh CapCut/Alight Motion. Yang masih belum dirender dan
-  didaftar di aplikasi per template: video bawaan template, penggandaan
-  layer (copies), bentuk khusus (sdf/poly), layer drawing, track musik
-  tambahan, dan efek yang file shader-nya tidak disediakan server atau
-  gagal compile di HP.
+  didaftar di aplikasi per template: video bawaan template, track musik
+  tambahan, efek khusus CapCut tertentu, LUT/HSL/kurva warna, overlay
+  compound, dan efek AM yang file shader-nya tidak disediakan server atau
+  gagal compile di HP. Copies, sdf/poly, dan clips kini dirender (v0.6.3);
+  drawing katalog kosong.
 - Font teks template tidak disediakan server, jadi teks digambar ulang dengan
   font pendekatan; bentuk huruf bisa beda dari aslinya.
 - Preview dirender lebih kecil dari export dan bisa melewati frame di HP
