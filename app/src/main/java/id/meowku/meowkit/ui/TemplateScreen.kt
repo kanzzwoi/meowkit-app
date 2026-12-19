@@ -5,6 +5,8 @@ import android.view.LayoutInflater
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -59,7 +61,8 @@ import androidx.compose.ui.res.painterResource
 import id.meowku.meowkit.R
 import id.meowku.meowkit.data.TemplateApi
 import id.meowku.meowkit.data.TemplateItem
-import id.meowku.meowkit.render.catalogAutoplayKeys
+import id.meowku.meowkit.render.pruneCatalogPlaying
+import id.meowku.meowkit.render.toggleCatalogPlaying
 import id.meowku.meowkit.render.catalogHeaderCollapsed
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -145,37 +148,22 @@ fun TemplateScreen(state: CatalogState, isActive: Boolean = true, onOpenTemplate
             }
         }
     }
-    // Autoplay hemat: cover diam secara default. Preview baru jalan
-    // setelah user berhenti scroll dan berdiam >2 detik, hanya 2 kartu
-    // di tengah area terlihat, dan berhenti begitu user scroll lagi.
-    val scrolling by remember {
-        derivedStateOf { state.gridState.isScrollInProgress }
-    }
-    var idleMs by remember { mutableStateOf(0L) }
-    LaunchedEffect(scrolling, isActive) {
-        idleMs = 0L
-        if (!scrolling && isActive) {
-            val start = System.currentTimeMillis()
-            while (true) {
-                delay(250)
-                idleMs = System.currentTimeMillis() - start
-                if (idleMs >= 2_000L) break
-            }
-        }
-    }
+    // Preview katalog v0.6.5: TIDAK ada autoplay idle. Ketuk area
+    // video = play/pause, ketuk dua kali cepat area video = buka
+    // detail, ketuk papan putih deskripsi = buka detail. Maks 2
+    // pemutar bersamaan; berhenti saat kartu scroll jauh (tidak
+    // terlihat lagi), pindah tab, atau buka detail (isActive false).
+    var playingIds by remember { mutableStateOf<List<String>>(emptyList()) }
     val visibleKeys by remember {
         derivedStateOf {
             state.gridState.layoutInfo.visibleItemsInfo
                 .mapNotNull { it.key as? String }
         }
     }
-    val autoplayKeys = catalogAutoplayKeys(
-        visibleKeys = visibleKeys,
-        isScrolling = scrolling,
-        idleMs = idleMs,
-        isActive = isActive,
-        maxPlayers = 2
-    )
+    LaunchedEffect(visibleKeys, isActive) {
+        val pruned = pruneCatalogPlaying(playingIds, visibleKeys, isActive)
+        if (pruned != playingIds) playingIds = pruned
+    }
     val headerCollapsed by remember {
         derivedStateOf {
             catalogHeaderCollapsed(
@@ -396,14 +384,21 @@ color = Mk.Ink,
                         TemplateCard(
                             item = item,
                             variantCount = item.projects.size,
-                            autoplay = isActive && item.id in autoplayKeys
-                        ) {
-                            if (item.projects.size > 1) {
-                                variantChoice = item.title to item.projects
-                            } else {
-                                onOpenTemplate(item)
+                            playing = isActive && item.id in playingIds,
+                            onTogglePlay = {
+                                playingIds = toggleCatalogPlaying(
+                                    playingIds, item.id, maxPlayers = 2
+                                )
+                            },
+                            onOpen = {
+                                playingIds = emptyList()
+                                if (item.projects.size > 1) {
+                                    variantChoice = item.title to item.projects
+                                } else {
+                                    onOpenTemplate(item)
+                                }
                             }
-                        }
+                        )
                     }
                     if (state.loading && state.items.isNotEmpty()) {
                         item(span = { GridItemSpan(2) }) {
@@ -530,10 +525,26 @@ color = Mk.Ink,
 }
 
 @Composable
-private fun TemplateCard(item: TemplateItem, variantCount: Int = 1, autoplay: Boolean = false, onClick: () -> Unit) {
-    MkCard(onClick = onClick) {
+private fun TemplateCard(
+    item: TemplateItem,
+    variantCount: Int = 1,
+    playing: Boolean = false,
+    onTogglePlay: () -> Unit = {},
+    onOpen: () -> Unit
+) {
+    MkCard {
         Column {
-            Box {
+            // Area video: ketuk = play/pause, ketuk dua kali cepat =
+            // buka detail. detectTapGestures membedakan keduanya:
+            // ketuk tunggal lambat tetap play/pause, tidak bentrok.
+            Box(
+                modifier = Modifier.pointerInput(item.id) {
+                    detectTapGestures(
+                        onTap = { onTogglePlay() },
+                        onDoubleTap = { onOpen() }
+                    )
+                }
+            ) {
                 AsyncImage(
                     model = item.coverUrl,
                     contentDescription = item.title,
@@ -543,8 +554,29 @@ private fun TemplateCard(item: TemplateItem, variantCount: Int = 1, autoplay: Bo
                         .aspectRatio(3f / 4f)
                         .background(Mk.SurfaceMuted)
                 )
-                if (autoplay) {
-                    AutoplayPreview(item)
+                if (playing) {
+                    CatalogPreview(item)
+                }
+                // Ikon play lingkaran kecil tipis di tengah area video
+                // (pause saat sedang jalan).
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Mk.Ink.copy(alpha = 0.35f))
+                        .border(
+                            1.dp,
+                            androidx.compose.ui.graphics.Color.White.copy(alpha = 0.9f),
+                            RoundedCornerShape(999.dp)
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        if (playing) "❚❚" else "▶",
+                        fontSize = if (playing) 10.sp else 13.sp,
+                        color = androidx.compose.ui.graphics.Color.White
+                    )
                 }
                 Box(
                     modifier = Modifier
@@ -570,7 +602,13 @@ private fun TemplateCard(item: TemplateItem, variantCount: Int = 1, autoplay: Bo
                     MkBadge(item.appLabel, dark = true)
                 }
             }
-            Column(modifier = Modifier.padding(10.dp)) {
+            // Papan putih deskripsi: ketuk = buka detail.
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onOpen() }
+                    .padding(10.dp)
+            ) {
                 Text(
                     item.title,
                     fontSize = 13.sp,
@@ -592,9 +630,9 @@ private fun TemplateCard(item: TemplateItem, variantCount: Int = 1, autoplay: Bo
 }
 
 
-/** Preview video katalog: hanya jalan setelah user berdiam >3 detik. */
+/** Preview video katalog: hanya jalan setelah user mengetuk area video. */
 @Composable
-private fun AutoplayPreview(item: TemplateItem) {
+private fun CatalogPreview(item: TemplateItem) {
     val context = LocalContext.current
     var ready by remember(item.id) { mutableStateOf(false) }
     val player = remember(item.id) {

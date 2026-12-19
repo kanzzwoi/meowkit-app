@@ -98,9 +98,16 @@ class RenderSession private constructor(
         return notes
     }
 
-    /** Render satu frame preview (resolusi lebih rendah, komposisi sama). */
-    suspend fun renderPreviewFrame(timeUs: Long): Bitmap = withContext(dispatcher) {
-        val (w, h) = previewSize(plan.width, plan.height)
+    /**
+     * Render satu frame preview pada sisi panjang adaptif
+     * (540/360/270). Jalur render sama persis dengan export,
+     * hanya resolusinya yang beda.
+     */
+    suspend fun renderPreviewFrame(
+        timeUs: Long,
+        longSide: Int = PREVIEW_LONG_SIDES.first()
+    ): Bitmap = withContext(dispatcher) {
+        val (w, h) = previewSizeForLongSide(plan.width, plan.height, longSide)
         renderFrameBitmap(timeUs, w, h)
     }
 

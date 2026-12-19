@@ -1,5 +1,6 @@
 package id.meowku.meowkit
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -34,11 +35,30 @@ import id.meowku.meowkit.ui.DetailScreen
 import id.meowku.meowkit.ui.Mk
 import id.meowku.meowkit.ui.TemplateScreen
 import id.meowku.meowkit.ui.UseTemplateScreen
+import id.meowku.meowkit.storage.RenderService
+import id.meowku.meowkit.storage.RenderStore
+import id.meowku.meowkit.ui.StorageScreen
 import id.meowku.meowkit.ui.WebScreen
 
 class MainActivity : ComponentActivity() {
+    // Ketuk notifikasi selesai/gagal membuka tab Storage item itu.
+    private val openStorageJob = androidx.compose.runtime.mutableStateOf<String?>(null)
+    private val openStorageTab = androidx.compose.runtime.mutableStateOf(false)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Rekonsiliasi render terhenti + hapus Storage lewat 24 jam
+        // setiap aplikasi dibuka; antrean lama dilanjutkan.
+        RenderStore.init(this)
+        RenderStore.reconcileAndCleanup(this)
+        RenderService.scheduleCleanupAlarm(this)
+        if (RenderStore.jobs.value.any {
+                it.status == id.meowku.meowkit.render.RenderStatus.QUEUED
+            }
+        ) {
+            RenderService.start(this)
+        }
+        handleStorageIntent(intent)
         setContent {
             MaterialTheme(
                 colorScheme = lightColorScheme(
@@ -50,16 +70,39 @@ class MainActivity : ComponentActivity() {
                 )
             ) {
                 Surface(modifier = Modifier.fillMaxSize(), color = Mk.Bg) {
-                    MeowkitApp()
+                    MeowkitApp(openStorageTab, openStorageJob)
                 }
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleStorageIntent(intent)
+    }
+
+    private fun handleStorageIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(RenderService.EXTRA_OPEN_STORAGE, false) == true) {
+            openStorageTab.value = true
+            openStorageJob.value =
+                intent.getStringExtra(RenderService.EXTRA_JOB_ID)
         }
     }
 }
 
 @Composable
-fun MeowkitApp() {
-    var tab by remember { mutableIntStateOf(0) } // 0 = Beranda, 1 = Template
+fun MeowkitApp(
+    openStorageTab: androidx.compose.runtime.MutableState<Boolean>,
+    openStorageJob: androidx.compose.runtime.MutableState<String?>
+) {
+    var tab by remember { mutableIntStateOf(0) } // 0 Beranda, 1 Template, 2 Storage
+    androidx.compose.runtime.LaunchedEffect(openStorageTab.value) {
+        if (openStorageTab.value) {
+            tab = 2
+            openStorageTab.value = false
+        }
+    }
     var selected by remember { mutableStateOf<TemplateItem?>(null) }
     var usingTemplate by remember { mutableStateOf(false) }
     // State katalog dipegang di sini supaya daftar, posisi scroll,
@@ -85,7 +128,12 @@ fun MeowkitApp() {
                         Box(modifier = Modifier.fillMaxSize().background(Mk.Bg)) {
                             UseTemplateScreen(
                                 item = current,
-                                onBack = { usingTemplate = false }
+                                onBack = { usingTemplate = false },
+                                onOpenStorage = {
+                                    usingTemplate = false
+                                    selected = null
+                                    tab = 2
+                                }
                             )
                         }
                     } else if (current != null) {
@@ -97,6 +145,14 @@ fun MeowkitApp() {
                             )
                         }
                     }
+                }
+            }
+            if (tab == 2) {
+                Box(modifier = Modifier.fillMaxSize().background(Mk.Bg)) {
+                    StorageScreen(
+                        openJobId = openStorageJob.value,
+                        onOpenJobConsumed = { openStorageJob.value = null }
+                    )
                 }
             }
         }
@@ -120,6 +176,12 @@ fun MeowkitApp() {
                 selected = tab == 1,
                 modifier = Modifier.weight(1f)
             ) { tab = 1 }
+            BottomTab(
+                label = "Storage",
+                icon = "▤",
+                selected = tab == 2,
+                modifier = Modifier.weight(1f)
+            ) { tab = 2 }
         }
     }
 }

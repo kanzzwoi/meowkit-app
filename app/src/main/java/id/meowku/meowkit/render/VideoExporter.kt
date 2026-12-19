@@ -48,18 +48,52 @@ data class ExportResult(
  * 2. Musik template diunduh lalu di-mux: AAC disalin apa adanya, format
  *    lain (mis. MP3) di-transcode ke AAC. Gagal audio tidak menggagalkan
  *    video; hasilnya diberi catatan jujur.
- * 3. Hasil disimpan ke galeri Movies/Meowkit (MediaStore).
+ * 3. Hasil ditulis ke file tujuan pemanggil. Sejak v0.6.5 export masuk
+ *    Storage internal dulu (tidak otomatis ke galeri); simpan ke galeri
+ *    adalah aksi eksplisit user dari Storage lewat [saveToGallery].
  */
 object VideoExporter {
 
     private const val FPS = 30
 
+    /** Export lama ke galeri; UI v0.6.5 memakai [exportToFile] + Storage. */
     suspend fun export(
         context: Context,
         session: RenderSession,
         settings: ExportSettings = ExportSettings.HD,
         onProgress: (percent: Int, stage: String) -> Unit
-    ): ExportResult = withContext(Dispatchers.Default) {
+    ): ExportResult {
+        val stamp = System.currentTimeMillis()
+        val outFile = File(
+            File(context.cacheDir, "export").apply { mkdirs() },
+            "final-export-$stamp.mp4"
+        )
+        try {
+            val result = exportToFile(context, session, settings, outFile, onProgress)
+            onProgress(97, "Menyimpan ke galeri…")
+            val displayName = "meowkit-${session.item.id}-$stamp.mp4"
+            val uri = saveToGallery(context, outFile, displayName)
+            onProgress(100, "Selesai")
+            return ExportResult(uri, displayName, result.audioIncluded, result.notes)
+        } finally {
+            outFile.delete()
+        }
+    }
+
+    data class FileExportResult(val audioIncluded: Boolean, val notes: List<String>)
+
+    /**
+     * Export ke [outFile] persis (Storage internal). Kualitas/semantik
+     * sama dengan export lama: sesi + jalur render yang sama, encoder
+     * hardware, musik di-mux + diverifikasi tidak bisu.
+     */
+    suspend fun exportToFile(
+        context: Context,
+        session: RenderSession,
+        settings: ExportSettings = ExportSettings.HD,
+        outFile: File,
+        onProgress: (percent: Int, stage: String) -> Unit
+    ): FileExportResult = withContext(Dispatchers.Default) {
         val item = session.item
         val plan = session.plan
         val notes = session.notes.toMutableList()
@@ -137,11 +171,14 @@ object VideoExporter {
                 notes += "Musik tidak bisa digabungkan di HP ini, video diexport tanpa suara."
             }
 
-            onProgress(97, "Menyimpan ke galeri…")
-            val displayName = "meowkit-${item.id}-$stamp.mp4"
-            val uri = saveToGallery(context, finalTemp, displayName)
+            onProgress(97, "Menyimpan ke Storage…")
+            outFile.parentFile?.mkdirs()
+            finalTemp.inputStream().use { input ->
+                outFile.outputStream().use { output -> input.copyTo(output) }
+            }
+            check(outFile.length() > 0L) { "File hasil export kosong" }
             onProgress(100, "Selesai")
-            ExportResult(uri, displayName, verifiedAudio, notes)
+            FileExportResult(verifiedAudio, notes)
         } finally {
             videoTemp.delete()
             audioTemp.delete()
@@ -1032,7 +1069,7 @@ object VideoExporter {
 
     // ------------------------------------------------------------------ simpan
 
-    private fun saveToGallery(context: Context, file: File, displayName: String): Uri {
+    fun saveToGallery(context: Context, file: File, displayName: String): Uri {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
             val values = ContentValues().apply {

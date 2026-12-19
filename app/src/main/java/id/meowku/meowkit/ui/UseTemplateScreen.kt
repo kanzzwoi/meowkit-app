@@ -66,7 +66,6 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import coil.compose.AsyncImage
 import id.meowku.meowkit.data.TemplateItem
-import id.meowku.meowkit.render.ExportResult
 import id.meowku.meowkit.render.MusicPlayerState
 import id.meowku.meowkit.render.MusicSyncAction
 import id.meowku.meowkit.render.MusicSyncInput
@@ -82,7 +81,10 @@ import id.meowku.meowkit.render.TemplateRendererProvider
 import id.meowku.meowkit.render.EXPORT_FPS_OPTIONS
 import id.meowku.meowkit.render.estimatedExportMb
 import id.meowku.meowkit.render.fittedCanvasSize
-import id.meowku.meowkit.render.previewPositionAt
+import id.meowku.meowkit.render.AdaptivePreviewController
+import id.meowku.meowkit.render.frameSkipTarget
+import id.meowku.meowkit.storage.RenderService
+import id.meowku.meowkit.storage.RenderStore
 import id.meowku.meowkit.render.withFps
 import id.meowku.meowkit.render.formatTimeLabel
 import id.meowku.meowkit.render.outputSizeFor
@@ -101,7 +103,11 @@ import kotlinx.coroutines.launch
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
+fun UseTemplateScreen(
+    item: TemplateItem,
+    onBack: () -> Unit,
+    onOpenStorage: () -> Unit = {}
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val renderer = TemplateRendererProvider.current
@@ -124,23 +130,20 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
     var defaultSlots by remember(item.id) { mutableStateOf<Set<Int>>(emptySet()) }
     var slotMenu by remember(item.id) { mutableIntStateOf(-1) }
     var cropSlot by remember(item.id) { mutableIntStateOf(-1) }
-    var exporting by remember(item.id) { mutableStateOf(false) }
-    var progress by remember(item.id) { mutableIntStateOf(0) }
-    var stage by remember(item.id) { mutableStateOf("") }
-    var result by remember(item.id) { mutableStateOf<ExportResult?>(null) }
-    var showResult by remember(item.id) { mutableStateOf(false) }
+    var enqueueing by remember(item.id) { mutableStateOf(false) }
+    var showQueued by remember(item.id) { mutableStateOf(false) }
+    var showNotifExplain by remember(item.id) { mutableStateOf(false) }
     var showExportSheet by remember(item.id) { mutableStateOf(false) }
     var exportSettings by remember(item.id) { mutableStateOf(ExportSettings.HD) }
     var exportFps by remember(item.id) { mutableIntStateOf(30) }
     var showInfo by remember(item.id) { mutableStateOf(false) }
     var error by remember(item.id) { mutableStateOf<String?>(null) }
-    var exportJob by remember(item.id) { mutableStateOf<Job?>(null) }
 
     val durationUs = ((plan?.durationS ?: item.durationS) * 1_000_000).toLong()
         .coerceAtLeast(1_000_000L)
     val filledCount = photos.count { it != null }
     val allFilled = filledCount >= slotCount
-    val canExport = allFilled && session != null && !preparing && !exporting
+    val canExport = allFilled && session != null && !preparing && !enqueueing
 
     val musicPlayer = remember(item.id) {
         // Buffer besar: musik editor tidak patah-patah berebut jaringan
@@ -155,6 +158,9 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
     DisposableEffect(musicPlayer) { onDispose { musicPlayer.release() } }
     var loadedAudioUrl by remember(item.id) { mutableStateOf<String?>(null) }
     val musicSyncHolder = remember(item.id) { MusicSyncStateHolder() }
+    // Resolusi preview adaptif 540 -> 360 -> 270 dari frame time
+    // terukur; export tetap resolusi pilihan user.
+    val adaptivePreview = remember(item.id) { AdaptivePreviewController() }
     val lastMusicSession = remember(item.id) { arrayOf<RenderSession?>(null) }
     /**
      * Satu-satunya jalur seek/play musik preview. Semua pemicu
@@ -211,7 +217,7 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
                     // pause selama scrub, export, dan rebuild sesi
                     // ganti foto supaya tidak mendahului visual yang
                     // membeku sampai ENDED lalu restart dari 0.
-                    wantsPlay = playing && !ended && !scrubbing && !exporting &&
+                    wantsPlay = playing && !ended && !scrubbing &&
                         !preparing && session != null,
                     muted = muted,
                     forceSeek = forceSeek && !duplicateForceSeek,
@@ -372,11 +378,13 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
         }
     }
 
-    LaunchedEffect(session, playing, scrubbing, exporting) {
+    LaunchedEffect(session, playing, scrubbing) {
         val currentSession = session ?: return@LaunchedEffect
-        if (!playing || scrubbing || exporting) {
+        if (!playing || scrubbing) {
             try {
-                frameBitmap = currentSession.renderPreviewFrame(positionUs)
+                frameBitmap = currentSession.renderPreviewFrame(
+                    positionUs, adaptivePreview.longSide
+                )
             } catch (e: Exception) {
                 // Frame sesekali gagal tidak menghentikan editor.
             }
@@ -390,22 +398,41 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
             return@LaunchedEffect
         }
         lastMusicSession[0] = currentSession
-        var startPos = positionUs
-        var startNanos = System.nanoTime()
+        val startPos = positionUs
+        val startNanos = System.nanoTime()
         var lastSyncMs = 0L
+        var lastRenderedFrame = -1L
         syncMusic(startPos, forceSeek = true)
         while (true) {
-            val elapsedUs = (System.nanoTime() - startNanos) / 1000
-            val state = previewPositionAt(startPos, elapsedUs, durationUs)
-            positionUs = state.positionUs
+            val frameStartNanos = System.nanoTime()
+            val elapsedUs = (frameStartNanos - startNanos) / 1000
+            // Frame-skip jam dinding: target selalu frame grid 30 fps
+            // terbaru; backlog frame yang terlewat tidak dirender
+            // satu-satu, jadi visual tetap sinkron musik.
+            val target = frameSkipTarget(
+                startPos, elapsedUs, durationUs,
+                fps = 30, lastRenderedFrame = lastRenderedFrame
+            )
+            positionUs = target.positionUs
+            if (target.frameIndex == lastRenderedFrame && !target.ended) {
+                // Frame grid yang sama: jangan render ulang, tunggu
+                // grid berikutnya (pacing, hemat CPU/GPU).
+                delay(8)
+                continue
+            }
             try {
-                frameBitmap = currentSession.renderPreviewFrame(state.positionUs)
+                frameBitmap = currentSession.renderPreviewFrame(
+                    target.positionUs, adaptivePreview.longSide
+                )
+                lastRenderedFrame = target.frameIndex
+                val renderMs = (System.nanoTime() - frameStartNanos) / 1_000_000.0
+                adaptivePreview.onFrame(renderMs, System.currentTimeMillis())
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 delay(100)
             }
-            if (state.ended) {
+            if (target.ended) {
                 // Durasi habis: berhenti, tidak loop. User pencet play
                 // lagi untuk memutar ulang dari awal.
                 ended = true
@@ -421,8 +448,12 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
             val nowMs = System.currentTimeMillis()
             if (nowMs - lastSyncMs >= 1_000) {
                 lastSyncMs = nowMs
-                syncMusic(state.positionUs)
+                syncMusic(target.positionUs)
             }
+            // Pacing maks ~30 fps: frame ringan tidak dirender
+            // berulang-ulang secepat mungkin.
+            val spentMs = (System.nanoTime() - frameStartNanos) / 1_000_000L
+            if (spentMs < 33L) delay(33L - spentMs)
         }
     }
 
@@ -449,7 +480,63 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
         )
     }
 
-    BackHandler { if (exporting) exportJob?.cancel() else onBack() }
+    // Export v0.6.5 masuk antrean Storage (maks 1 render berjalan,
+    // sisanya antre), jalan di latar belakang, hasil tidak otomatis
+    // masuk galeri dan tersimpan 24 jam di Storage.
+    fun enqueueExport() {
+        if (enqueueing) return
+        enqueueing = true
+        error = null
+        val settings = exportSettings.withFps(exportFps)
+        val photosSnapshot = photos
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    RenderStore.enqueue(
+                        context.applicationContext, item, photosSnapshot, settings
+                    )
+                }
+                RenderService.start(context.applicationContext)
+                showQueued = true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = "Export gagal masuk antrean: " +
+                    "${e.message ?: "kesalahan tidak dikenal"}"
+            } finally {
+                enqueueing = false
+            }
+        }
+    }
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        // Diizinkan atau ditolak, render tetap jalan; bedanya hanya
+        // notifikasi progres/selesai. Progres selalu ada di Storage.
+        enqueueExport()
+    }
+    fun startExportFlow() {
+        showExportSheet = false
+        playing = false
+        try {
+            musicPlayer.pause()
+        } catch (e: Exception) {
+            // Abaikan.
+        }
+        val needsNotifPermission =
+            android.os.Build.VERSION.SDK_INT >= 33 &&
+                androidx.core.content.ContextCompat.checkSelfPermission(
+                    context, android.Manifest.permission.POST_NOTIFICATIONS
+                ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (needsNotifPermission) {
+            // Jelaskan dulu sebelum minta izin.
+            showNotifExplain = true
+        } else {
+            enqueueExport()
+        }
+    }
+
+    BackHandler { onBack() }
 
     val ratio = if ((plan?.width ?: item.width) > 0 && (plan?.height ?: item.height) > 0) {
         ((plan?.width ?: item.width).toFloat() / (plan?.height ?: item.height).toFloat())
@@ -470,7 +557,7 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
                     .clip(RoundedCornerShape(10.dp))
                     .background(Mk.Surface)
                     .border(2.dp, Mk.Ink, RoundedCornerShape(10.dp))
-                    .clickable(enabled = !exporting) { onBack() },
+                    .clickable { onBack() },
                 contentAlignment = Alignment.Center
             ) {
                 Text("✕", fontSize = 16.sp, color = Mk.Ink, fontWeight = FontWeight.Bold)
@@ -582,7 +669,7 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
                     .clip(CircleShape)
                     .background(Mk.Accent)
                     .border(2.dp, Mk.Ink, CircleShape)
-                    .clickable(enabled = session != null && !exporting) {
+                    .clickable(enabled = session != null) {
                         if (ended) {
                             // Putar ulang dari awal: efek playback
                             // jalan lagi dan seek eksplisit syncMusic
@@ -655,7 +742,7 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
                 SlotStripBox(
                     index = index,
                     uri = photos.getOrNull(index),
-                    enabled = !exporting,
+                    enabled = true,
                     isDefault = index in defaultSlots
                 ) {
                     if (photos.getOrNull(index) == null) pickPhoto(index) else slotMenu = index
@@ -714,7 +801,10 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
                 Text("Export video", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Mk.Ink)
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "Pilih resolusi. Makin tinggi makin tajam, makin lama dan besar filenya.",
+                    "Pilih resolusi. Makin tinggi makin tajam, makin lama dan besar filenya. " +
+                        "Render jalan di latar belakang satu per satu (yang lain antre), " +
+                        "hasil masuk tab Storage selama 24 jam — tidak otomatis ke galeri. " +
+                        "Dari Storage kamu bisa putar, simpan ke galeri, atau bagikan.",
                     fontSize = 13.sp, color = Mk.Muted
                 )
                 Spacer(Modifier.height(12.dp))
@@ -787,131 +877,90 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
                     )
                     Spacer(Modifier.height(10.dp))
                 }
-                MkButton(text = "Export sekarang", enabled = canExport) {
-                    val currentSession = session ?: return@MkButton
-                    showExportSheet = false
-                    playing = false
-                    try {
-                        musicPlayer.pause()
-                    } catch (e: Exception) {
-                        // Abaikan.
-                    }
-                    exporting = true
-                    progress = 0
-                    stage = "Memulai export…"
-                    result = null
-                    error = null
-                    val settings = exportSettings.withFps(exportFps)
-                    exportJob = scope.launch {
-                        try {
-                            val done = renderer.export(
-                                context.applicationContext, currentSession, settings
-                            ) { percent, label ->
-                                progress = percent
-                                stage = label
-                            }
-                            result = done
-                            showResult = true
-                        } catch (e: CancellationException) {
-                            error = "Export dibatalkan. Video belum tersimpan."
-                        } catch (e: Exception) {
-                            error = "Export gagal: ${e.message ?: "kesalahan tidak dikenal"}. " +
-                                "Coba lagi, atau pilih foto lain kalau fotonya bermasalah."
-                        } finally {
-                            exporting = false
-                        }
-                    }
+                MkButton(
+                    text = if (enqueueing) "Memasukkan ke antrean…" else "Export sekarang",
+                    enabled = canExport
+                ) {
+                    startExportFlow()
                 }
             }
         }
     }
 
-    // ---- Overlay progres export ----
-    if (exporting) {
+    // ---- Penjelasan izin notifikasi sebelum diminta ----
+    if (showNotifExplain) {
         AlertDialog(
-            onDismissRequest = { },
+            onDismissRequest = { showNotifExplain = false },
             containerColor = Mk.Bg,
-            title = { Text("Mengexport video…", fontWeight = FontWeight.Bold, color = Mk.Ink) },
+            title = {
+                Text("Notifikasi render", fontWeight = FontWeight.Bold, color = Mk.Ink)
+            },
             text = {
-                Column {
-                    Text(stage, fontSize = 13.sp, color = Mk.Muted)
-                    Spacer(Modifier.height(12.dp))
-                    LinearProgressIndicator(
-                        progress = { progress.coerceIn(0, 100) / 100f },
-                        color = Mk.Accent,
-                        trackColor = Mk.SurfaceMuted,
-                        modifier = Modifier.fillMaxWidth().height(10.dp)
-                            .clip(RoundedCornerShape(999.dp))
-                            .border(1.5.dp, Mk.Ink, RoundedCornerShape(999.dp))
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Text("$progress%", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Mk.Ink)
-                }
+                Text(
+                    "Meowkit mau menampilkan notifikasi progres render, tombol " +
+                        "batal, dan kabar saat video selesai/gagal, supaya render " +
+                        "aman jalan di latar belakang walau aplikasi dihapus dari " +
+                        "recent apps. Kalau ditolak, render tetap jalan dan " +
+                        "progresnya terlihat di tab Storage.",
+                    color = Mk.Muted
+                )
             },
             confirmButton = {
-                TextButton(onClick = { exportJob?.cancel() }) {
-                    Text("Batalkan", color = Mk.Danger, fontWeight = FontWeight.Bold)
+                TextButton(onClick = {
+                    showNotifExplain = false
+                    notifPermissionLauncher.launch(
+                        android.Manifest.permission.POST_NOTIFICATIONS
+                    )
+                }) {
+                    Text("Izinkan", color = Mk.Ink, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    showNotifExplain = false
+                    enqueueExport()
+                }) {
+                    Text("Nanti saja", color = Mk.Muted, fontWeight = FontWeight.Bold)
                 }
             }
         )
     }
 
-    // ---- Sheet hasil export: berhasil + bagikan ----
-    val done = result
-    if (showResult && done != null && !exporting) {
+    // ---- Sheet masuk antrean Storage ----
+    if (showQueued) {
         ModalBottomSheet(
-            onDismissRequest = { showResult = false },
+            onDismissRequest = { showQueued = false },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = Mk.Bg
         ) {
             Column(modifier = Modifier.padding(horizontal = 18.dp).padding(bottom = 24.dp)) {
                 Text(
-                    "🎉 Video berhasil diexport!",
+                    "Render masuk antrean Storage",
                     fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Mk.Ink
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    "Tersimpan di galeri folder Movies/Meowkit (${done.displayName})." +
-                        if (done.audioIncluded) " Musik template ikut."
-                        else " Tanpa musik.",
+                    "Render berjalan satu per satu di latar belakang; kalau ada " +
+                        "render lain, yang ini menunggu giliran. Kamu boleh keluar " +
+                        "aplikasi atau menghapusnya dari recent apps, render tetap " +
+                        "jalan. Force stop dari Pengaturan tetap menghentikannya " +
+                        "(batas Android) dan render tercatat Terhenti di Storage.",
                     fontSize = 13.sp, color = Mk.Muted
                 )
-                for (note in done.notes.distinct()) {
-                    Spacer(Modifier.height(4.dp))
-                    Text("• $note", fontSize = 12.sp, color = Mk.Muted)
-                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Hasilnya tersimpan di Storage 24 jam, tidak otomatis masuk " +
+                        "galeri. Ketuk videonya di Storage untuk putar, simpan ke " +
+                        "galeri, atau bagikan sebelum terhapus otomatis.",
+                    fontSize = 13.sp, color = Mk.Muted
+                )
                 Spacer(Modifier.height(16.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    ShareChip("WhatsApp", Modifier.weight(1f)) {
-                        shareVideo(context, done.uri, "com.whatsapp") {
-                            error = "WhatsApp tidak terpasang di HP ini."
-                        }
-                    }
-                    ShareChip("Instagram", Modifier.weight(1f)) {
-                        shareVideo(context, done.uri, "com.instagram.android") {
-                            error = "Instagram tidak terpasang di HP ini."
-                        }
-                    }
-                    ShareChip("Lainnya", Modifier.weight(1f)) {
-                        shareVideo(context, done.uri, null) {
-                            error = "Tidak ada aplikasi untuk membagikan video."
-                        }
-                    }
-                }
-                Spacer(Modifier.height(12.dp))
-                MkButton(text = "Putar Video") {
-                    try {
-                        val intent = Intent(Intent.ACTION_VIEW).apply {
-                            setDataAndType(done.uri, "video/mp4")
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        }
-                        context.startActivity(intent)
-                    } catch (e: ActivityNotFoundException) {
-                        error = "Tidak ada aplikasi pemutar video. Buka dari galeri Movies/Meowkit."
-                    }
+                MkButton(text = "Lihat di Storage") {
+                    showQueued = false
+                    onOpenStorage()
                 }
                 Spacer(Modifier.height(10.dp))
-                MkSecondaryButton(text = "Tutup") { showResult = false }
+                MkSecondaryButton(text = "Tetap di editor") { showQueued = false }
             }
         }
     }

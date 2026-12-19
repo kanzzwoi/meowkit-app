@@ -257,19 +257,9 @@ fun prettyEffectName(effectId: String): String {
     return cleaned.replaceFirstChar { it.uppercase() }
 }
 
-/** Ukuran preview editor: lebih kecil dari export demi kelancaran di HP. */
-fun previewSize(sceneWidth: Int, sceneHeight: Int): Pair<Int, Int> {
-    val w = max(2, sceneWidth)
-    val h = max(2, sceneHeight)
-    val scale = min(640f / max(w, h).toFloat(), 360f / min(w, h).toFloat())
-    val s = if (scale > 1f) 1f else scale
-    fun even(v: Float): Int {
-        val r = (v * s).roundToInt()
-        val e = if (r % 2 == 0) r else r - 1
-        return max(96, e)
-    }
-    return even(w.toFloat()) to even(h.toFloat())
-}
+/** Ukuran preview editor awal (sisi panjang 540, adaptif turun bila berat). */
+fun previewSize(sceneWidth: Int, sceneHeight: Int): Pair<Int, Int> =
+    previewSizeForLongSide(sceneWidth, sceneHeight, PREVIEW_LONG_SIDES.first())
 
 /** Format waktu editor m:ss, mis. 0:07 / 1:05. */
 fun formatTimeLabel(seconds: Double): String {
@@ -376,30 +366,6 @@ fun ExportSettings.withFps(fps: Int): ExportSettings =
 fun exportFrameCount(durationUs: Long, fps: Int): Int {
     val safeFps = if (fps in EXPORT_FPS_OPTIONS) fps else 30
     return max(1, ceil(durationUs.toDouble() * safeFps / 1_000_000.0).toInt())
-}
-
-/**
- * Autoplay katalog hemat: cover diam secara default. Preview hanya boleh
- * jalan bila user sudah berhenti scroll/berdiam >= [requiredIdleMs] dan
- * katalog aktif. Yang diputar kartu di TENGAH area terlihat (bukan paling
- * atas), maks [maxPlayers] pemutar bersamaan.
- */
-fun catalogAutoplayKeys(
-    visibleKeys: List<String>,
-    isScrolling: Boolean,
-    idleMs: Long,
-    isActive: Boolean,
-    maxPlayers: Int = 2,
-    requiredIdleMs: Long = 2_000L
-): Set<String> {
-    if (!isActive || isScrolling || idleMs < requiredIdleMs) return emptySet()
-    val keys = visibleKeys.distinct()
-    if (keys.isEmpty() || maxPlayers <= 0) return emptySet()
-    // Ambil jendela [maxPlayers] kartu yang berpusat di tengah daftar
-    // terlihat, supaya yang bergerak yang sedang dilihat user.
-    val center = keys.size / 2
-    val start = (center - maxPlayers / 2).coerceIn(0, max(0, keys.size - maxPlayers))
-    return keys.subList(start, min(keys.size, start + maxPlayers)).toSet()
 }
 
 /** Header katalog ringkas saat user sudah scroll melewati ambang. */

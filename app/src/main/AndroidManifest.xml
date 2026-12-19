@@ -4,6 +4,11 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- v0.6.5 export latar belakang: foreground service render +
+         notifikasi progres/selesai/gagal. Tidak ada izin lain. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- DUMP bawaan AndroidX ProfileInstaller: aplikasi tidak membutuhkannya,
          jadi dicabut dari manifest gabungan. -->
     <uses-permission
@@ -32,12 +37,24 @@
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|keyboardHidden"
             android:exported="true"
+            android:launchMode="singleTop"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Render latar belakang maks 1 + antrean Storage. -->
+        <service
+            android:name=".storage.RenderService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <!-- Alarm inexact hapus video Storage lewat 24 jam. -->
+        <receiver
+            android:name=".storage.StorageCleanupReceiver"
+            android:exported="false" />
 
         <!-- Receiver ProfileInstaller ikut dimatikan: fitur baseline profile
              tidak dipakai, dan komponennya hanya menambah permukaan izin. -->

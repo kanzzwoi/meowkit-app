@@ -1,11 +1,41 @@
 # Meowkit (Android)
 
-Aplikasi Android Meowkit v0.6.4 — Kotlin + Jetpack Compose, package `id.meowku.meowkit`.
+Aplikasi Android Meowkit v0.6.5 — Kotlin + Jetpack Compose, package `id.meowku.meowkit`.
 
-Unduh APK: lihat halaman **Releases** repo ini (`meowkit-v0.6.4.apk`), lalu install di HP.
+Unduh APK: lihat halaman **Releases** repo ini (`meowkit-v0.6.5.apk`), lalu install di HP.
 Kalau Android minta izin "install dari sumber tidak dikenal", izinkan untuk browser/file manager yang kamu pakai membuka APK-nya.
 Pengguna v0.2.1/v0.2.2 bisa langsung install menimpa; pengguna v0.2.0 (debug key) harus uninstall dulu.
 
+
+## v0.6.5
+
+- **Preview editor lebih lancar:** resolusi preview adaptif sisi panjang
+  540 → 360 → 270 berdasarkan frame time terukur (turun bila berat, naik
+  lagi bila ringan, hysteresis anti-flapping), pacing + frame-skip
+  mengikuti jam dinding supaya musik sinkron tanpa lompat kasar, cache
+  lokasi uniform/atribut shader dan buffer readback/quad. Preview dan
+  export tetap jalur render yang sama; kualitas/semantik export tidak
+  berubah.
+- **Export latar belakang + antrean maks 1:** render berjalan sebagai
+  foreground service dengan notifikasi progres (persen, nama template,
+  batal), selesai, dan gagal. Menghapus aplikasi dari recent apps tidak
+  menghentikan render. Render lain antre FIFO dan terlihat di Storage,
+  bisa dibatalkan. Force stop dari Pengaturan tetap menghentikan render
+  (batas Android); proses yang dibunuh sistem/hemat baterai tercatat
+  Terhenti di Storage dan bisa dicoba lagi dengan parameter tersimpan.
+- **Tab Storage** (Beranda, Template, Storage): video selesai masuk
+  Storage, tidak otomatis masuk galeri. Tersimpan 24 jam dari selesai
+  lalu terhapus otomatis (dicek saat aplikasi dibuka + alarm terjadwal),
+  bisa dihapus manual dengan konfirmasi. Ketuk video untuk preview,
+  lalu simpan ke galeri atau bagikan WhatsApp/Instagram/Lainnya.
+- **Gestur katalog baru:** autoplay idle dihapus. Ketuk area video =
+  play/pause preview (ikon play lingkaran kecil tipis di tengah, maks 2
+  pemutar bersamaan, berhenti saat scroll jauh/pindah tab/buka detail),
+  ketuk papan putih deskripsi = buka detail, ketuk dua kali cepat area
+  video = buka detail.
+- Izin baru hanya `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC`,
+  dan `POST_NOTIFICATIONS` (dijelaskan di aplikasi sebelum diminta;
+  ditolak render tetap jalan, progres terlihat di Storage).
 
 ## v0.6.4
 

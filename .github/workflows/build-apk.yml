@@ -51,13 +51,13 @@ jobs:
       - name: Siapkan nama file APK
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk dist/meowkit-v0.6.4.apk
+          cp app/build/outputs/apk/release/app-release.apk dist/meowkit-v0.6.5.apk
           ls -lh dist/
 
       - name: Verifikasi tanda tangan release key
         run: |
           APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
-          "$APKSIGNER" verify --print-certs dist/meowkit-v0.6.4.apk | tee /tmp/certs.txt
+          "$APKSIGNER" verify --print-certs dist/meowkit-v0.6.5.apk | tee /tmp/certs.txt
           DIGEST=$(grep -i "SHA-256 digest" /tmp/certs.txt | head -1 | sed 's/.*: //' | tr -d ': ' | tr 'A-F' 'a-f')
           echo "Signer SHA-256: $DIGEST"
           test "$DIGEST" = "922907ccfa442d90b505b777461b9f2004ba6255b880f2e2abfdc41fa8ddfa01"
@@ -65,21 +65,24 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: meowkit-v0.6.4-apk
-          path: dist/meowkit-v0.6.4.apk
+          name: meowkit-v0.6.5-apk
+          path: dist/meowkit-v0.6.5.apk
 
-      - name: Buat / perbarui GitHub Release v0.6.4
+      - name: Buat / perbarui GitHub Release v0.6.5
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.6.4
-          name: Meowkit v0.6.4
+          tag_name: v0.6.5
+          name: Meowkit v0.6.5
           body: |
-            Aplikasi Android Meowkit v0.6.4 — total template selalu terlihat di katalog.
+            Aplikasi Android Meowkit v0.6.5 — preview editor lebih lancar, export latar belakang + tab Storage, gestur katalog baru.
 
-            - Jumlah template kini menempel di baris filter yang tetap tampil saat scroll, mengikuti filter CapCut/Alight Motion dan pencarian aktif.
-            - Izin tetap hanya INTERNET dan ACCESS_NETWORK_STATE.
+            - Preview editor: resolusi adaptif 540 → 360 → 270 mengikuti beban frame, frame-skip mengikuti jam dinding supaya musik tetap sinkron, cache lokasi shader/buffer. Export tidak berubah kualitasnya.
+            - Export jalan di latar belakang (maks 1 render, sisanya antre terlihat di Storage), aman dihapus dari recent apps, notifikasi progres + batal. Force stop tetap menghentikan render (batas Android); render yang terhenti tercatat di Storage dan bisa dicoba lagi.
+            - Tab Storage di samping Template: video selesai masuk Storage (tidak otomatis ke galeri), tersimpan 24 jam lalu terhapus otomatis. Ketuk video untuk preview, simpan ke galeri, bagikan WhatsApp/Instagram/Lainnya, atau hapus manual.
+            - Katalog: tidak ada autoplay lagi. Ketuk area video = play/pause preview (ikon play kecil di tengah), ketuk papan putih deskripsi = buka detail, ketuk dua kali cepat area video = buka detail.
+            - Izin baru: FOREGROUND_SERVICE, FOREGROUND_SERVICE_DATA_SYNC, POST_NOTIFICATIONS (dijelaskan di aplikasi sebelum diminta; ditolak render tetap jalan).
 
             Pengguna v0.2.1 ke atas bisa langsung install menimpa (release key sama). Pengguna v0.2.0 (debug key) tetap harus uninstall dulu.
 
-            Install: unduh `meowkit-v0.6.4.apk`, buka file-nya, izinkan install dari sumber tidak dikenal bila diminta Android.
-          files: dist/meowkit-v0.6.4.apk
+            Install: unduh `meowkit-v0.6.5.apk`, buka file-nya, izinkan install dari sumber tidak dikenal bila diminta Android.
+          files: dist/meowkit-v0.6.5.apk

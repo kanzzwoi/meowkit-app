@@ -2,4 +2,6 @@
 <paths>
     <external-files-path name="movies" path="Movies/" />
     <cache-path name="cache" path="." />
+    <!-- Video Storage internal dibagikan lewat FileProvider. -->
+    <files-path name="storage" path="storage/" />
 </paths>

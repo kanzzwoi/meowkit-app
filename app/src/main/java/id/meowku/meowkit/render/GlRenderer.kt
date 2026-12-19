@@ -69,6 +69,26 @@ class GlEngine(
     private var windowSurface: EGLSurface = EGL14.EGL_NO_SURFACE
 
     private val programs = mutableMapOf<String, Int>()
+    // Cache lokasi uniform/atribut: glGetUniformLocation per draw adalah
+    // panggilan driver mahal di PowerVR dan dulu dilakukan puluhan kali
+    // per frame. Program yang sama selalu punya lokasi yang sama.
+    private val uniformLocCache = mutableMapOf<String, Int>()
+    private val attribLocCache = mutableMapOf<String, Int>()
+    // Buffer readback + quad dipakai ulang, bukan alokasi direct baru
+    // tiap frame (alokasi direct memicu GC + zeroing di HP kentang).
+    private var readbackBuffer: ByteBuffer? = null
+    private val quadBuffers = mutableListOf<FloatBuffer>()
+    private var quadBufferIndex = 0
+
+    private fun uniformLoc(program: Int, name: String): Int =
+        uniformLocCache.getOrPut("$program:$name") {
+            GLES20.glGetUniformLocation(program, name)
+        }
+
+    private fun attribLoc(program: Int, name: String): Int =
+        attribLocCache.getOrPut("$program:$name") {
+            GLES20.glGetAttribLocation(program, name)
+        }
     val failedShaders = linkedSetOf<String>()
     private var blitProgram = 0
     private var quadProgram = 0
@@ -178,6 +198,8 @@ class GlEngine(
             pool.clear()
             for ((_, prog) in programs) GLES20.glDeleteProgram(prog)
             programs.clear()
+            uniformLocCache.clear()
+            attribLocCache.clear()
         } catch (e: Exception) {
             // Cleanup GL gagal tidak boleh menggagalkan penutupan sesi.
         }
@@ -412,9 +434,9 @@ class GlEngine(
         GLES20.glUseProgram(tintProgram)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, source.tex)
-        GLES20.glGetUniformLocation(tintProgram, "uTexture")
+        uniformLoc(tintProgram, "uTexture")
             .takeIf { it >= 0 }?.let { GLES20.glUniform1i(it, 0) }
-        GLES20.glGetUniformLocation(tintProgram, "uTint")
+        uniformLoc(tintProgram, "uTint")
             .takeIf { it >= 0 }?.let {
                 GLES20.glUniform4f(
                     it,
@@ -470,11 +492,11 @@ class GlEngine(
             GLES20.glUseProgram(clipProgram)
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, sub.tex)
-            GLES20.glGetUniformLocation(clipProgram, "uSrc")
+            uniformLoc(clipProgram, "uSrc")
                 .takeIf { it >= 0 }?.let { GLES20.glUniform1i(it, 0) }
             GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mask.tex)
-            GLES20.glGetUniformLocation(clipProgram, "uMask")
+            uniformLoc(clipProgram, "uMask")
                 .takeIf { it >= 0 }?.let { GLES20.glUniform1i(it, 1) }
             drawFullscreenQuad(clipProgram)
             releaseTarget(sub)
@@ -1292,9 +1314,9 @@ class GlEngine(
             }
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + unit)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, target.tex)
-            val samplerLoc = GLES20.glGetUniformLocation(program, "${tex.id}.texture")
+            val samplerLoc = uniformLoc(program, "${tex.id}.texture")
             if (samplerLoc >= 0) GLES20.glUniform1i(samplerLoc, unit)
-            val sizeLoc = GLES20.glGetUniformLocation(program, "${tex.id}.size")
+            val sizeLoc = uniformLoc(program, "${tex.id}.size")
             if (sizeLoc >= 0) {
                 GLES20.glUniform2f(
                     sizeLoc, target.width.toFloat(), target.height.toFloat()
@@ -1318,7 +1340,7 @@ class GlEngine(
         passIndex: Int,
         iter: Int
     ) {
-        fun loc(name: String) = GLES20.glGetUniformLocation(program, name)
+        fun loc(name: String) = uniformLoc(program, name)
         loc("u_amOd").takeIf { it >= 0 }?.let { GLES20.glUniform1f(it, od) }
         loc("u_amBackingSize").takeIf { it >= 0 }?.let {
             GLES20.glUniform2f(it, backingW.toFloat(), backingH.toFloat())
@@ -1353,7 +1375,7 @@ class GlEngine(
         pixelScale: Float
     ) {
         for ((name, value) in params) {
-            val location = GLES20.glGetUniformLocation(program, name)
+            val location = uniformLoc(program, name)
             if (location < 0) continue
             var values = value.at(relFrame, tracks)
             if (name in PIXEL_PARAMS) {
@@ -1443,15 +1465,15 @@ class GlEngine(
             GLES20.glUseProgram(blendProgram)
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, content.tex)
-            GLES20.glGetUniformLocation(blendProgram, "uSrc")
+            uniformLoc(blendProgram, "uSrc")
                 .takeIf { it >= 0 }?.let { GLES20.glUniform1i(it, 0) }
             GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, comp.tex)
-            GLES20.glGetUniformLocation(blendProgram, "uDst")
+            uniformLoc(blendProgram, "uDst")
                 .takeIf { it >= 0 }?.let { GLES20.glUniform1i(it, 1) }
-            GLES20.glGetUniformLocation(blendProgram, "uMode")
+            uniformLoc(blendProgram, "uMode")
                 .takeIf { it >= 0 }?.let { GLES20.glUniform1i(it, blendMode.ordinal) }
-            GLES20.glGetUniformLocation(blendProgram, "uOpacity")
+            uniformLoc(blendProgram, "uOpacity")
                 .takeIf { it >= 0 }?.let { GLES20.glUniform1f(it, opacity) }
             drawFullscreenQuad(blendProgram)
             releaseTarget(comp)
@@ -1687,7 +1709,7 @@ class GlEngine(
         GLES20.glUseProgram(program)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, ccTextureFor(bitmap))
-        fun loc(name: String) = GLES20.glGetUniformLocation(program, name)
+        fun loc(name: String) = uniformLoc(program, name)
         loc("uTexture").takeIf { it >= 0 }?.let { GLES20.glUniform1i(it, 0) }
         val chroma = segment.chroma
         loc("uChromaOn").takeIf { it >= 0 }?.let {
@@ -1747,9 +1769,9 @@ class GlEngine(
             canvasPos[i * 2] = positions[i * 2] * 0.5f + 0.5f
             canvasPos[i * 2 + 1] = 0.5f - positions[i * 2 + 1] * 0.5f
         }
-        val posLoc = GLES20.glGetAttribLocation(program, "aPosition")
-        val uvLoc = GLES20.glGetAttribLocation(program, "aUv")
-        val canvasLoc = GLES20.glGetAttribLocation(program, "aCanvas")
+        val posLoc = attribLoc(program, "aPosition")
+        val uvLoc = attribLoc(program, "aUv")
+        val canvasLoc = attribLoc(program, "aCanvas")
         fun attrib(location: Int, values: FloatArray) {
             if (location < 0) return
             GLES20.glEnableVertexAttribArray(location)
@@ -1814,7 +1836,7 @@ class GlEngine(
         GLES20.glUseProgram(program)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, input.tex)
-        fun loc(name: String) = GLES20.glGetUniformLocation(program, name)
+        fun loc(name: String) = uniformLoc(program, name)
         loc("uTexture").takeIf { it >= 0 }?.let { GLES20.glUniform1i(it, 0) }
         loc("uKind").takeIf { it >= 0 }?.let { GLES20.glUniform1i(it, kind.ordinal) }
         loc("uTime").takeIf { it >= 0 }?.let { GLES20.glUniform1f(it, timeS) }
@@ -1878,7 +1900,7 @@ class GlEngine(
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, comp.tex)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, layer.tex)
-        fun loc(name: String) = GLES20.glGetUniformLocation(program, name)
+        fun loc(name: String) = uniformLoc(program, name)
         loc("uBase").takeIf { it >= 0 }?.let { GLES20.glUniform1i(it, 0) }
         loc("uTop").takeIf { it >= 0 }?.let { GLES20.glUniform1i(it, 1) }
         loc("uMode").takeIf { it >= 0 }?.let { GLES20.glUniform1i(it, blend.ordinal) }
@@ -1903,8 +1925,16 @@ class GlEngine(
             blitProgram, comp,
             floatArrayOf(crop[0], crop[3], crop[2], crop[1]), 1f
         )
-        val buffer = ByteBuffer.allocateDirect(outWidth * outHeight * 4)
-            .order(ByteOrder.nativeOrder())
+        val needed = outWidth * outHeight * 4
+        val cached = readbackBuffer
+        val buffer = if (cached != null && cached.capacity() >= needed) {
+            cached
+        } else {
+            ByteBuffer.allocateDirect(needed)
+                .order(ByteOrder.nativeOrder())
+                .also { readbackBuffer = it }
+        }
+        buffer.clear()
         GLES20.glReadPixels(
             0, 0, outWidth, outHeight,
             GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buffer
@@ -1944,14 +1974,26 @@ class GlEngine(
     }
 
     private fun floatBuffer(values: FloatArray): FloatBuffer {
-        val buf = ByteBuffer.allocateDirect(values.size * 4)
-            .order(ByteOrder.nativeOrder()).asFloatBuffer()
+        // Pool 4 buffer bergilir: satu draw memakai maks 2 buffer
+        // (posisi + uv) bersamaan, jadi tidak saling menimpa.
+        while (quadBuffers.size < 4) {
+            quadBuffers += ByteBuffer.allocateDirect(64 * 4)
+                .order(ByteOrder.nativeOrder()).asFloatBuffer()
+        }
+        var buf = quadBuffers[quadBufferIndex % quadBuffers.size]
+        quadBufferIndex++
+        if (buf.capacity() < values.size) {
+            buf = ByteBuffer.allocateDirect(values.size * 4)
+                .order(ByteOrder.nativeOrder()).asFloatBuffer()
+            quadBuffers[(quadBufferIndex - 1) % quadBuffers.size] = buf
+        }
+        buf.clear()
         buf.put(values).position(0)
         return buf
     }
 
     private fun drawFullscreenQuad(program: Int) {
-        val posLoc = GLES20.glGetAttribLocation(program, "aPosition")
+        val posLoc = attribLoc(program, "aPosition")
         if (posLoc < 0) return
         val buf = floatBuffer(FULLSCREEN_POSITIONS)
         GLES20.glEnableVertexAttribArray(posLoc)
@@ -1969,13 +2011,13 @@ class GlEngine(
         GLES20.glUseProgram(program)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, source.tex)
-        GLES20.glGetUniformLocation(program, "uTexture").takeIf { it >= 0 }?.let {
+        uniformLoc(program, "uTexture").takeIf { it >= 0 }?.let {
             GLES20.glUniform1i(it, 0)
         }
-        GLES20.glGetUniformLocation(program, "uUvRect").takeIf { it >= 0 }?.let {
+        uniformLoc(program, "uUvRect").takeIf { it >= 0 }?.let {
             GLES20.glUniform4f(it, uvRect[0], uvRect[1], uvRect[2], uvRect[3])
         }
-        GLES20.glGetUniformLocation(program, "uOpacity").takeIf { it >= 0 }?.let {
+        uniformLoc(program, "uOpacity").takeIf { it >= 0 }?.let {
             GLES20.glUniform1f(it, opacity)
         }
         drawFullscreenQuad(program)
@@ -1991,17 +2033,17 @@ class GlEngine(
         GLES20.glUseProgram(program)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, source.tex)
-        GLES20.glGetUniformLocation(program, "uTexture").takeIf { it >= 0 }?.let {
+        uniformLoc(program, "uTexture").takeIf { it >= 0 }?.let {
             GLES20.glUniform1i(it, 0)
         }
-        GLES20.glGetUniformLocation(program, "uUvRect").takeIf { it >= 0 }?.let {
+        uniformLoc(program, "uUvRect").takeIf { it >= 0 }?.let {
             GLES20.glUniform4f(it, 0f, 0f, 1f, 1f)
         }
-        GLES20.glGetUniformLocation(program, "uOpacity").takeIf { it >= 0 }?.let {
+        uniformLoc(program, "uOpacity").takeIf { it >= 0 }?.let {
             GLES20.glUniform1f(it, opacity)
         }
-        val posLoc = GLES20.glGetAttribLocation(program, "aPosition")
-        val uvLoc = GLES20.glGetAttribLocation(program, "aUv")
+        val posLoc = attribLoc(program, "aPosition")
+        val uvLoc = attribLoc(program, "aUv")
         val posBuf = floatBuffer(positions)
         val uvBuf = floatBuffer(uvs)
         GLES20.glEnableVertexAttribArray(posLoc)

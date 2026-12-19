@@ -193,9 +193,10 @@ class RenderPlanTest {
 
     @Test
     fun previewSizeIsSmallerThanExportButSameAspect() {
-        assertEquals(360 to 640, previewSize(1080, 1920))
-        assertEquals(360 to 360, previewSize(1080, 1080))
-        assertEquals(640 to 360, previewSize(1920, 1080))
+        // Sisi panjang awal adaptif 540 (v0.6.5), aspek sama.
+        assertEquals(304 to 540, previewSize(1080, 1920))
+        assertEquals(540 to 540, previewSize(1080, 1080))
+        assertEquals(540 to 304, previewSize(1920, 1080))
         // Tidak upscale template kecil.
         assertEquals(360 to 640, previewSize(360, 640))
     }
@@ -258,27 +259,6 @@ class RenderPlanTest {
         // Tidak upscale melewati scene.
         assertEquals(720 to 720, outputSizeFor(720, 720, ExportSettings.FULL_HD))
         assertEquals(true, estimatedExportMb(720, 1280, ExportSettings.HD, 19.0) > 1.0)
-    }
-
-    @Test
-    fun catalogAutoplayOnlyAfterIdle() {
-        val visible = listOf("a", "b", "c", "d", "e")
-        // Baru berhenti / masih scroll: cover diam, tidak ada pemutar.
-        assertTrue(catalogAutoplayKeys(visible, false, 1_000, true).isEmpty())
-        assertTrue(catalogAutoplayKeys(visible, true, 10_000, true).isEmpty())
-        assertTrue(catalogAutoplayKeys(visible, false, 10_000, false).isEmpty())
-        // Berdiam >2 detik: maks 2 kartu di TENGAH area terlihat,
-        // bukan yang paling atas.
-        assertEquals(setOf("b", "c"), catalogAutoplayKeys(visible, false, 2_001, true))
-        assertEquals(
-            setOf("b", "c", "d"),
-            catalogAutoplayKeys(visible, false, 5_000, true, maxPlayers = 3)
-        )
-        // Daftar terlihat pendek: semua yang ada, tanpa keluar batas.
-        assertEquals(
-            setOf("a"),
-            catalogAutoplayKeys(listOf("a"), false, 5_000, true)
-        )
     }
 
     @Test
