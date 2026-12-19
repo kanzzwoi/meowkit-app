@@ -396,10 +396,37 @@ class GlEngine(
             )
             canvas.save()
             canvas.concat(canvasMatrix)
-            // Jalur utama: glyph asli template dari liveText, digambar
-            // pas ke box layer (rasio program = rasio box, terbukti).
+            // Jalur utama: glyph asli template dari liveText. Dua kelas:
+            // program blok digambar pas ke box layer; program strip
+            // per-huruf (parts) dipotong per tile lalu ditaruh ke rect
+            // masing-masing di layer (template 295/357/59).
             val glyphBitmap = liveText?.programBitmap(spec.programKey, spec.fillColor)
-            if (glyphBitmap != null) {
+            if (glyphBitmap != null && spec.parts.isNotEmpty()) {
+                paint.style = Paint.Style.FILL
+                paint.alpha = 255
+                for (part in spec.parts) {
+                    val src = Rect(
+                        (part.tile[0] * glyphBitmap.width).roundToInt()
+                            .coerceIn(0, glyphBitmap.width - 1),
+                        (part.tile[1] * glyphBitmap.height).roundToInt()
+                            .coerceIn(0, glyphBitmap.height - 1),
+                        ((part.tile[0] + part.tile[2]) * glyphBitmap.width)
+                            .roundToInt().coerceIn(1, glyphBitmap.width),
+                        ((part.tile[1] + part.tile[3]) * glyphBitmap.height)
+                            .roundToInt().coerceIn(1, glyphBitmap.height)
+                    )
+                    if (src.width() <= 0 || src.height() <= 0) continue
+                    canvas.drawBitmap(
+                        glyphBitmap, src,
+                        RectF(
+                            part.rect[0], part.rect[1],
+                            part.rect[0] + part.rect[2],
+                            part.rect[1] + part.rect[3]
+                        ),
+                        paint
+                    )
+                }
+            } else if (glyphBitmap != null) {
                 paint.style = Paint.Style.FILL
                 paint.alpha = 255
                 canvas.drawBitmap(
