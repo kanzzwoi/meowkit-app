@@ -5,24 +5,29 @@ import android.net.Uri
 import id.meowku.meowkit.data.TemplateItem
 
 /**
- * Modul render template di HP (v0.2.0).
+ * Modul render template di HP (v0.3.0).
  *
- * - Alight Motion: subset layer dirender native dari data job template
- *   (timing, urutan, opacity, transform, fill media/warna/gradien);
- *   efek shader yang belum didukung didaftar jujur di UI.
+ * - Alight Motion: scene dirender native termasuk efek shader aslinya
+ *   (.frag diunduh runtime), grup bersarang, dan teks gambar ulang.
  * - CapCut / fallback: mode sederhana mengikuti timing slot.
- * Export MP4 nyata lewat MediaCodec, musik template ikut di-mux.
+ * Preview editor dan export MP4 memakai [RenderSession] yang sama.
  */
 interface TemplateRenderer {
-    /** Baca rencana render (mode, efek belum didukung, musik) untuk UI. */
+    /** Baca rencana render (mode, efek didukung/belum, musik) untuk UI. */
     suspend fun loadPlan(template: TemplateItem): RenderPlan
+
+    /** Siapkan sesi preview+export untuk foto per slot (null = kosong). */
+    suspend fun prepareSession(
+        context: Context,
+        template: TemplateItem,
+        plan: RenderPlan,
+        photos: List<Uri?>
+    ): RenderSession
 
     /** Export video ke galeri. [onProgress] persen 0..100 + label tahap. */
     suspend fun export(
         context: Context,
-        template: TemplateItem,
-        plan: RenderPlan,
-        photos: List<Uri>,
+        session: RenderSession,
         onProgress: (percent: Int, stage: String) -> Unit
     ): ExportResult
 }
@@ -31,13 +36,18 @@ object NativeRenderer : TemplateRenderer {
     override suspend fun loadPlan(template: TemplateItem): RenderPlan =
         TemplateJob.loadPlan(template)
 
-    override suspend fun export(
+    override suspend fun prepareSession(
         context: Context,
         template: TemplateItem,
         plan: RenderPlan,
-        photos: List<Uri>,
+        photos: List<Uri?>
+    ): RenderSession = RenderSession.prepare(context, template, plan, photos)
+
+    override suspend fun export(
+        context: Context,
+        session: RenderSession,
         onProgress: (percent: Int, stage: String) -> Unit
-    ): ExportResult = VideoExporter.export(context, template, plan, photos, onProgress)
+    ): ExportResult = VideoExporter.export(context, session, onProgress)
 }
 
 object TemplateRendererProvider {
