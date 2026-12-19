@@ -45,8 +45,9 @@ class RenderPlanTest {
 
     @Test
     fun layerOrderIsBackToFront() {
-        // Array depan-ke-belakang: indeks besar digambar duluan (di belakang),
+        // Array belakang-ke-depan: indeks kecil digambar duluan (di belakang),
         // z negatif paling belakang, pinnedLast paling depan.
+        // Bukti template 295: foto slot 0-58, embed teks 69, watermark 71-74.
         val keys = listOf(
             LayerOrderKey(false, 0, 0),
             LayerOrderKey(false, 0, 5),
@@ -54,7 +55,7 @@ class RenderPlanTest {
             LayerOrderKey(true, 0, 1)
         )
         val sorted = keys.sorted()
-        assertEquals(listOf(3, 5, 0, 1), sorted.map { it.index })
+        assertEquals(listOf(3, 0, 5, 1), sorted.map { it.index })
     }
 
     @Test
