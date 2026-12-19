@@ -32,7 +32,9 @@ class AudioTrackSpec(
     val srcS: Double,
     val volume: Float,
     // Keyframe volume [waktuDetik, volume] bila ada (fade in/out).
-    val volumeKeyframes: List<FloatArray> = emptyList()
+    val volumeKeyframes: List<FloatArray> = emptyList(),
+    // Kecepatan putar segmen (CapCut speed); mixer me-resample PCM.
+    val speed: Double = 1.0
 )
 
 sealed interface RenderPlan {
@@ -277,21 +279,34 @@ object TemplateJob {
                 val amKey = s.optString("am_key", "")
                 slotAmKeys += amKey
                 // Foto bawaan slot = foto yang tampil di preview template.
-                defaultPhotoUrls += if (amKey.isNotBlank()) {
-                    amAssetUrl(item.id, amKey)
-                } else {
-                    null
+                // AM memakai am_key; CapCut memakai material pertama slot
+                // lewat endpoint media yang sama dengan overlay/musik.
+                val slotMaterial = s.optJSONArray("materials")
+                    ?.optString(0, "") ?: ""
+                defaultPhotoUrls += when {
+                    amKey.isNotBlank() -> amAssetUrl(item.id, amKey)
+                    slotMaterial.isNotBlank() ->
+                        CapCutParser.mediaUrl(item.id, slotMaterial)
+                    else -> null
                 }
             }
         }
         val slotCount = maxOf(item.slots, slotStarts.size).coerceAtLeast(1)
         val engine = root.optString("engine")
         val scene = root.optJSONObject("scene")
-        return if (engine == "am" && scene != null) {
-            parseAm(item, root, scene, slotStarts, slotAmKeys, slotCount, defaultPhotoUrls)
-        } else {
-            parseSimple(item, root, slotStarts, slotCount, defaultPhotoUrls)
+        if (engine == "am" && scene != null) {
+            return parseAm(
+                item, root, scene, slotStarts, slotAmKeys, slotCount, defaultPhotoUrls
+            )
         }
+        // CapCut: renderer pendekatan native dari draft-nya sendiri.
+        // Gagal parse / tidak ada segmen visual -> mode sederhana lama.
+        val capCut = try {
+            CapCutParser.parse(item, root, slotCount, defaultPhotoUrls)
+        } catch (e: Exception) {
+            null
+        }
+        return capCut ?: parseSimple(item, root, slotStarts, slotCount, defaultPhotoUrls)
     }
 
     private fun parseSimple(
