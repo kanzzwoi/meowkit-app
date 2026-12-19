@@ -1,5 +1,7 @@
 package id.meowku.meowkit.ui
 
+import android.view.LayoutInflater
+
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -38,6 +40,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import id.meowku.meowkit.R
 import id.meowku.meowkit.data.TemplateItem
 
 @Composable
@@ -88,17 +91,38 @@ fun DetailScreen(
             ) {
                 AndroidView(
                     factory = { ctx ->
-                        PlayerView(ctx).apply {
+                        // Layout XML memaksa surface_type="texture_view";
+                        // PlayerView programatik default-nya SurfaceView yang
+                        // mengabaikan clip Compose saat resize zoom.
+                        (LayoutInflater.from(ctx)
+                            .inflate(R.layout.player_texture_view, null) as PlayerView).apply {
                             this.player = player
                             useController = false
                             resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                            clipChildren = true
+                            clipToPadding = true
                             setBackgroundColor(android.graphics.Color.BLACK)
                         }
+                    },
+                    update = { view ->
+                        if (view.player !== player) view.player = player
+                        view.useController = false
+                        view.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                        view.clipChildren = true
+                        view.clipToPadding = true
+                    },
+                    onReset = { view ->
+                        if (view.player === player) view.player = null
+                    },
+                    onRelease = { view ->
+                        if (view.player === player) view.player = null
                     },
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(max = 520.dp)
                         .aspectRatio(ratio)
+                        // Pengaman kedua, radius sama dengan Box pembungkus.
+                        .clip(RoundedCornerShape(20.dp))
                 )
                 if (!playing) {
                     Box(
