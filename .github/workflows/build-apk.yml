@@ -27,7 +27,14 @@ jobs:
       - name: Unit test logika renderer
         run: |
           chmod +x gradlew
-          ./gradlew testReleaseUnitTest --stacktrace
+          set +e
+          ./gradlew testReleaseUnitTest --stacktrace > /tmp/unit.log 2>&1
+          code=$?
+          tail -n 200 /tmp/unit.log
+          if [ $code -ne 0 ]; then
+            grep -E "^e: |FAILED|AssertionError|error:" /tmp/unit.log | head -n 30 | while IFS= read -r line; do echo "::error::$line"; done
+            exit $code
+          fi
 
       - name: Decode release keystore dari secrets
         env:
