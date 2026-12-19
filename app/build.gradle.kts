@@ -12,15 +12,35 @@ android {
         applicationId = "id.meowku.meowkit"
         minSdk = 24
         targetSdk = 34
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.2.1"
+    }
+
+    signingConfigs {
+        create("release") {
+            // Keystore rilis hanya ada di GitHub Actions secrets
+            // (KEYSTORE_BASE64 di-decode workflow ke file sementara,
+            // password/alias dari secrets). Tidak ada key di repo.
+            val keystorePath = System.getenv("KEYSTORE_PATH")
+            if (!keystorePath.isNullOrBlank()) {
+                storeFile = file(keystorePath)
+                storeType = "PKCS12"
+                storePassword = System.getenv("KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("KEY_ALIAS")
+                keyPassword = System.getenv("KEY_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
         release {
-            // Ditandatangani debug key supaya APK Release bisa langsung
-            // diinstall dari GitHub tanpa keystore rilis. Lihat README.
-            signingConfig = signingConfigs.getByName("debug")
+            // CI memakai release key dari secrets. Build lokal tanpa
+            // secrets jatuh ke debug key supaya tetap bisa diinstall.
+            signingConfig = if (System.getenv("KEYSTORE_PATH").isNullOrBlank()) {
+                signingConfigs.getByName("debug")
+            } else {
+                signingConfigs.getByName("release")
+            }
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
