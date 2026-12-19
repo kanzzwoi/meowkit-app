@@ -197,8 +197,10 @@ class RenderPlanTest {
         assertEquals(304 to 540, previewSize(1080, 1920))
         assertEquals(540 to 540, previewSize(1080, 1080))
         assertEquals(540 to 304, previewSize(1920, 1080))
+        // Scene 360x640 sisi panjangnya di atas 540: ikut turun.
+        assertEquals(304 to 540, previewSize(360, 640))
         // Tidak upscale template kecil.
-        assertEquals(360 to 640, previewSize(360, 640))
+        assertEquals(270 to 480, previewSize(270, 480))
     }
 
     @Test
