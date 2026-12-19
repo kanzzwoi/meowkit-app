@@ -1,5 +1,7 @@
 package id.meowku.meowkit.ui
 
+import android.view.LayoutInflater
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -611,17 +613,41 @@ private fun AutoplayPreview(item: TemplateItem) {
         modifier = Modifier
             .fillMaxWidth()
             .aspectRatio(3f / 4f)
+            // Pengaman kedua: TextureView menghormati clip Compose, jadi
+            // permukaan zoom tidak bisa tembus ke kartu sebelah.
+            .clip(RoundedCornerShape(14.dp))
     ) {
         AndroidView(
             factory = { ctx ->
-                PlayerView(ctx).apply {
+                // Layout XML memaksa surface_type="texture_view"; PlayerView
+                // programatik default-nya SurfaceView yang mengabaikan clip.
+                (LayoutInflater.from(ctx)
+                    .inflate(R.layout.player_texture_view, null) as PlayerView).apply {
                     this.player = player
                     useController = false
                     resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                    clipChildren = true
+                    clipToPadding = true
                     setBackgroundColor(android.graphics.Color.TRANSPARENT)
                 }
             },
-            modifier = Modifier.fillMaxSize()
+            update = { view ->
+                // View dipakai ulang di grid: ikat ulang ke player item ini.
+                if (view.player !== player) view.player = player
+                view.useController = false
+                view.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                view.clipChildren = true
+                view.clipToPadding = true
+            },
+            onReset = { view ->
+                if (view.player === player) view.player = null
+            },
+            onRelease = { view ->
+                if (view.player === player) view.player = null
+            },
+            modifier = Modifier
+                .fillMaxSize()
+                .clip(RoundedCornerShape(14.dp))
         )
         if (!ready) {
             // Loading di tengah kartu selagi preview disiapkan.
