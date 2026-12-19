@@ -171,6 +171,29 @@ fun DetailScreen(
                     if (item.ratio.isNotBlank()) InfoRow("Rasio", item.ratio)
                 }
             }
+            if (item.appLabel.contains("CapCut", ignoreCase = true)) {
+                Spacer(Modifier.height(14.dp))
+                MkCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Text(
+                            "Mode CapCut pendekatan",
+                            color = Mk.Ink,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.sp
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "Foto, overlay, keyframe, transisi, dan musik mengikuti " +
+                                "data draft template; efek dominan ditiru dengan shader " +
+                                "pendekatan Meowkit, bukan mesin CapCut. Sebagian efek " +
+                                "khusus (mis. efek wajah, Border Elektrik, Astral, LUT, " +
+                                "font asli) bisa berbeda dari preview.",
+                            color = Mk.Muted,
+                            fontSize = 13.sp
+                        )
+                    }
+                }
+            }
             Spacer(Modifier.height(14.dp))
             Text(
                 "Ketuk Pakai Template, isi foto di tiap kotak, lalu lihat " +
