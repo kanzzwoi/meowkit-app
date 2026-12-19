@@ -43,3 +43,20 @@ Simulasi bukan HP user: tidak membuktikan shader compile di PowerVR
 GE8320, kelancaran preview, kecepatan export, atau audio export.
 Itu hanya bisa dibuktikan di realme C25. Audio multi-track dan
 probe trek AAC diverifikasi terpisah dari file export.
+
+## Harness CapCut (v0.6.2)
+
+`capcut.py` merender frame draft CapCut dengan logika CapCutPlan
+(cover-fit, transform setengah canvas, render_index, keyframe,
+chroma/mask/blend, efek pendekatan) dan membandingkannya dengan
+frame preview pada timestamp sama untuk template
+166/267/202/22/9124/14. Cache job/preview/media di `cache-capcut/`
+(jobs/, preview/, media/<id>/), hasil contact sheet berlabel
+kiri=templateviral kanan=Meowkit di `results/capcut/`.
+
+Catatan jujur: preview CapCut memakai foto asli template, sedangkan
+slot draft berisi foto bawaan grup, jadi MAE absolut didominasi beda
+foto dan tidak sebanding dengan MAE AM. Yang dibuktikan harness ini:
+geometri/overlay/mask/watermark/outro sejajar (mis. outro 14 MAE
+1,14; chibi+teks overlay 166 dan diagonal mask 22 di posisi sama;
+cover-fit menang jauh atas contain), bukan kesetiaan piksel penuh.
