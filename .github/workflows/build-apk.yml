@@ -51,13 +51,13 @@ jobs:
       - name: Siapkan nama file APK
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk dist/meowkit-v0.5.1.apk
+          cp app/build/outputs/apk/release/app-release.apk dist/meowkit-v0.5.2.apk
           ls -lh dist/
 
       - name: Verifikasi tanda tangan release key
         run: |
           APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
-          "$APKSIGNER" verify --print-certs dist/meowkit-v0.5.1.apk | tee /tmp/certs.txt
+          "$APKSIGNER" verify --print-certs dist/meowkit-v0.5.2.apk | tee /tmp/certs.txt
           DIGEST=$(grep -i "SHA-256 digest" /tmp/certs.txt | head -1 | sed 's/.*: //' | tr -d ': ' | tr 'A-F' 'a-f')
           echo "Signer SHA-256: $DIGEST"
           test "$DIGEST" = "922907ccfa442d90b505b777461b9f2004ba6255b880f2e2abfdc41fa8ddfa01"
@@ -65,22 +65,22 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: meowkit-v0.5.1-apk
-          path: dist/meowkit-v0.5.1.apk
+          name: meowkit-v0.5.2-apk
+          path: dist/meowkit-v0.5.2.apk
 
-      - name: Buat / perbarui GitHub Release v0.5.1
+      - name: Buat / perbarui GitHub Release v0.5.2
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.5.1
-          name: Meowkit v0.5.1
+          tag_name: v0.5.2
+          name: Meowkit v0.5.2
           body: |
-            Aplikasi Android Meowkit v0.5.1 — perbaikan teks template dan tombol ke atas.
+            Aplikasi Android Meowkit v0.5.2 — animasi teks per potong.
 
-            - Teks template yang hilang tampil lagi di preview custom dan export: urutan gambar layer diperbaiki (foto tidak lagi menutupi teks/adjustment), teks per-huruf (parts) dipotong dari strip glyph dan ditaruh ke posisinya, mask glyph dibaca sebagai alpha.
-            - Katalog template: tombol kecil panah ke atas muncul setelah scroll jauh, ketuk untuk langsung balik ke paling atas.
+            - Animasi teks per potong/per huruf dijalankan dari track parts.mb: alpha reveal bergiliran, rotasi, dan offset tiap potong, bukan blok teks utuh seperti PNG ditempel.
+            - Transform layer/embed dikonversi dari koordinat GL bottom-origin, posisi dan ukuran teks sama dengan preview aslinya.
             - Izin tetap hanya INTERNET dan ACCESS_NETWORK_STATE.
 
             Pengguna v0.2.1 ke atas bisa langsung install menimpa (release key sama). Pengguna v0.2.0 (debug key) tetap harus uninstall dulu.
 
-            Install: unduh `meowkit-v0.5.1.apk`, buka file-nya, izinkan install dari sumber tidak dikenal bila diminta Android.
-          files: dist/meowkit-v0.5.1.apk
+            Install: unduh `meowkit-v0.5.2.apk`, buka file-nya, izinkan install dari sumber tidak dikenal bila diminta Android.
+          files: dist/meowkit-v0.5.2.apk
