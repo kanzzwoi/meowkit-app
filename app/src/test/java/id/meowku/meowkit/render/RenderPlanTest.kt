@@ -1,0 +1,156 @@
+package id.meowku.meowkit.render
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class RenderPlanTest {
+
+    @Test
+    fun affineFromMatrix16MapsLayerCenterToCenterNorm() {
+        // Template 208 layer 0 frame 0: acLayerToScreen + acLayerCenterNorm [0.5, 0.5]
+        val m = floatArrayOf(
+            1.6526f, 0f, 0f, -0.3263f,
+            0f, 1.6526f, 0f, -0.3263f,
+            0f, 0f, 1f, 0f,
+            0f, 0f, 0f, 1f
+        )
+        val affine = Affine.fromMatrix16(m)
+        assertEquals(0.5f, affine.mapX(0.5f, 0.5f), 0.001f)
+        assertEquals(0.5f, affine.mapY(0.5f, 0.5f), 0.001f)
+    }
+
+    @Test
+    fun affineHandlesRotation() {
+        // Template 208 layer 30 di tengah: pusat tetap [0.5, 0.5] walau berputar.
+        val m = floatArrayOf(
+            -0.166f, -1.8152f, 0f, 1.4906f,
+            0.2133f, -0.4469f, 0f, 0.6168f,
+            0f, 0f, 1f, 0f,
+            0f, 0f, 0f, 1f
+        )
+        val affine = Affine.fromMatrix16(m)
+        assertEquals(0.5f, affine.mapX(0.5f, 0.5f), 0.001f)
+        assertEquals(0.5f, affine.mapY(0.5f, 0.5f), 0.001f)
+    }
+
+    @Test
+    fun trackRefIndexClampsToBuffer() {
+        val ref = TrackRef(offset = 100, stride = 16)
+        assertEquals(100, ref.indexAt(0, 1000))
+        assertEquals(100 + 5 * 16, ref.indexAt(5, 1000))
+        assertEquals(1000 - 16, ref.indexAt(10_000, 1000))
+        assertEquals(100, ref.indexAt(-3, 1000))
+    }
+
+    @Test
+    fun layerOrderIsBackToFront() {
+        // Array depan-ke-belakang: indeks besar digambar duluan (di belakang),
+        // z negatif paling belakang, pinnedLast paling depan.
+        val keys = listOf(
+            LayerOrderKey(false, 0, 0),
+            LayerOrderKey(false, 0, 5),
+            LayerOrderKey(false, -900, 3),
+            LayerOrderKey(true, 0, 1)
+        )
+        val sorted = keys.sorted()
+        assertEquals(listOf(3, 5, 0, 1), sorted.map { it.index })
+    }
+
+    @Test
+    fun sceneFrameAtClamps() {
+        assertEquals(0, sceneFrameAt(0, 60, 903))
+        assertEquals(60, sceneFrameAt(1_000_000, 60, 903))
+        assertEquals(902, sceneFrameAt(999_000_000, 60, 903))
+        assertEquals(0, sceneFrameAt(-5, 60, 903))
+    }
+
+    @Test
+    fun outputSizeCapsAt720x1280Equivalent() {
+        assertEquals(720 to 1280, outputSize(1080, 1920))
+        assertEquals(720 to 1280, outputSize(720, 1280))
+        assertEquals(720 to 720, outputSize(1080, 1080))
+        assertEquals(1280 to 720, outputSize(1920, 1080))
+        // Tidak upscale.
+        assertEquals(480 to 854, outputSize(480, 854))
+    }
+
+    @Test
+    fun slotSegmentsFollowStartUs() {
+        // Template 208: slot mulai 0 / 4,016667 / 9,833333 dtk, durasi 15,05 dtk.
+        val segments = buildSlotSegments(
+            listOf(0L, 4_016_667L, 9_833_333L), 15_050_000L, 3
+        )
+        assertEquals(3, segments.size)
+        assertEquals(0L, segments[0].startUs)
+        assertEquals(4_016_667L, segments[0].endUs)
+        assertEquals(9_833_333L, segments[2].startUs)
+        assertEquals(15_050_000L, segments[2].endUs)
+        assertEquals(1, segmentIndexAt(segments, 5_000_000L))
+        assertEquals(2, segmentIndexAt(segments, 14_000_000L))
+    }
+
+    @Test
+    fun slotSegmentsHandleDuplicateStartsAndLateFirst() {
+        // Kolase: beberapa slot mulai di waktu yang sama; foto pertama
+        // tetap tampil dari 0 supaya tidak ada layar hitam.
+        val segments = buildSlotSegments(
+            listOf(2_300_000L, 4_116_667L, 4_116_667L, 8_350_000L),
+            18_600_000L, 4
+        )
+        assertEquals(4, segments.size)
+        assertEquals(0L, segments.first().startUs)
+        assertEquals(18_600_000L, segments.last().endUs)
+        // Semua foto kebagian tampil, segmen tidak tumpang tindih.
+        assertEquals(setOf(0, 1, 2, 3), segments.map { it.photoIndex }.toSet())
+        for (i in 1 until segments.size) {
+            assertTrue(segments[i].startUs >= segments[i - 1].endUs - 1)
+            assertTrue(segments[i].durationUs > 0)
+        }
+    }
+
+    @Test
+    fun slotSegmentsFallbackEqualSplit() {
+        val segments = buildSlotSegments(emptyList(), 12_000_000L, 3)
+        assertEquals(3, segments.size)
+        assertEquals(0L, segments[0].startUs)
+        assertEquals(4_000_000L, segments[1].startUs)
+        assertEquals(12_000_000L, segments[2].endUs)
+    }
+
+    @Test
+    fun crossfadeAndKenBurns() {
+        val segment = SlotSegment(1, 4_000_000L, 8_000_000L)
+        assertEquals(0f, crossfadeAlpha(segment, 4_000_000L), 0.001f)
+        assertEquals(0.5f, crossfadeAlpha(segment, 4_175_000L), 0.001f)
+        assertEquals(1f, crossfadeAlpha(segment, 5_000_000L), 0.001f)
+        assertEquals(1f, kenBurnsScale(0, 0f), 0.001f)
+        assertEquals(1.07f, kenBurnsScale(0, 1f), 0.001f)
+        assertEquals(1.07f, kenBurnsScale(1, 0f), 0.001f)
+        assertEquals(1f, kenBurnsScale(1, 1f), 0.001f)
+    }
+
+    @Test
+    fun coverCropRectCenters() {
+        // Foto landscape ke slot portrait 9:16 -> crop kiri-kanan.
+        val crop = coverCropRect(1920, 1080, 9f / 16f)
+        assertEquals(1080, crop.height)
+        assertEquals(608, crop.width)
+        assertEquals((1920 - 608) / 2, crop.left)
+        // Aspek sama -> utuh.
+        val full = coverCropRect(720, 1280, 9f / 16f)
+        assertEquals(720, full.width)
+        assertEquals(1280, full.height)
+    }
+
+    @Test
+    fun prettyEffectNames() {
+        assertEquals(
+            "Motion Blur",
+            prettyEffectName("com.alightcreative.effects.motionblur4")
+        )
+        assertEquals("Tile (pola berulang)", prettyEffectName("com.alightcreative.effects.tile"))
+        assertEquals("Shadow", prettyEffectName("com.alightcreative.internal.shadow"))
+        assertTrue(prettyEffectName("com.alightcreative.effects.sesuatu9").isNotBlank())
+    }
+}

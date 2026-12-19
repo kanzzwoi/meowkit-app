@@ -24,35 +24,39 @@ jobs:
       - name: Setup Gradle cache
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build release APK (debug signing, lihat README)
+      - name: Unit test logika renderer
         run: |
           chmod +x gradlew
-          ./gradlew assembleRelease --stacktrace
+          ./gradlew testReleaseUnitTest --stacktrace
+
+      - name: Build release APK (debug signing, lihat README)
+        run: ./gradlew assembleRelease --stacktrace
 
       - name: Siapkan nama file APK
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk dist/meowkit-v0.1.0.apk
+          cp app/build/outputs/apk/release/app-release.apk dist/meowkit-v0.2.0.apk
           ls -lh dist/
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: meowkit-v0.1.0-apk
-          path: dist/meowkit-v0.1.0.apk
+          name: meowkit-v0.2.0-apk
+          path: dist/meowkit-v0.2.0.apk
 
-      - name: Buat / perbarui GitHub Release v0.1.0
+      - name: Buat / perbarui GitHub Release v0.2.0
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.1.0
-          name: Meowkit v0.1.0
+          tag_name: v0.2.0
+          name: Meowkit v0.2.0
           body: |
-            Aplikasi Android Meowkit v0.1.0.
+            Aplikasi Android Meowkit v0.2.0 — sekarang bisa export template jadi video langsung di HP.
 
             - Tab Beranda: web Meowkit (meowkit.zone.id) di dalam aplikasi, unduhan masuk folder Download.
             - Tab Template: katalog template viral + preview video + pilih foto sesuai slot.
-            - Export/render template di HP belum tersedia di versi ini (masih dalam pengerjaan).
+            - **Export template (baru):** template Alight Motion dirender mengikuti gerakan, timing, dan susunan layer aslinya (subset native); template CapCut memakai mode sederhana mengikuti timing slot. Musik template ikut masuk video. Hasil MP4 tersimpan di galeri folder Movies/Meowkit, ada tombol Buka/Bagikan.
+            - Jujur soal batas: efek shader template (motion blur, wave warp, tile, dll) belum ikut dirender di versi ini — daftarnya ditampilkan di aplikasi sebelum export, jadi hasil bisa beda dari preview di bagian efeknya.
 
-            Install: unduh `meowkit-v0.1.0.apk`, buka file-nya, izinkan install dari sumber tidak dikenal bila diminta Android.
-            APK v1 ditandatangani debug key.
-          files: dist/meowkit-v0.1.0.apk
+            Install: unduh `meowkit-v0.2.0.apk`, buka file-nya, izinkan install dari sumber tidak dikenal bila diminta Android.
+            APK ditandatangani debug key (sama seperti v0.1.0, bisa langsung update tanpa uninstall).
+          files: dist/meowkit-v0.2.0.apk

@@ -46,7 +46,7 @@ object TemplateApi {
                 connectTimeout = 15_000
                 readTimeout = 20_000
                 setRequestProperty("Accept", "application/json")
-                setRequestProperty("User-Agent", "MeowkitApp/0.1.0 (Android)")
+                setRequestProperty("User-Agent", "MeowkitApp/0.2.0 (Android)")
             }
             try {
                 val code = conn.responseCode

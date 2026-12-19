@@ -52,7 +52,7 @@ import java.io.File
 import java.io.FileOutputStream
 
 const val MEOWKIT_WEB_URL = "https://meowkit.zone.id"
-const val APP_USER_AGENT_MARKER = "MeowkitApp/0.1.0"
+const val APP_USER_AGENT_MARKER = "MeowkitApp/0.2.0"
 
 /** Jembatan JS untuk unduhan blob: (hasil fitur downloader/HD di web). */
 class BlobDownloadBridge(private val context: Context) {

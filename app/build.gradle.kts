@@ -12,13 +12,13 @@ android {
         applicationId = "id.meowku.meowkit"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
     }
 
     buildTypes {
         release {
-            // v1 ditandatangani debug key supaya APK Release bisa langsung
+            // Ditandatangani debug key supaya APK Release bisa langsung
             // diinstall dari GitHub tanpa keystore rilis. Lihat README.
             signingConfig = signingConfigs.getByName("debug")
             isMinifyEnabled = false
@@ -59,4 +59,5 @@ dependencies {
     implementation("io.coil-kt:coil-compose:2.7.0")
     implementation("androidx.media3:media3-exoplayer:1.4.1")
     implementation("androidx.media3:media3-ui:1.4.1")
+    testImplementation("junit:junit:4.13.2")
 }

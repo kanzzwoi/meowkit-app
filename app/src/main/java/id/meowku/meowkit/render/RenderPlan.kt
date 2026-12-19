@@ -1,0 +1,224 @@
+package id.meowku.meowkit.render
+
+import kotlin.math.floor
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+/**
+ * Logika murni renderer (tanpa Android) supaya bisa diuji unit test JVM.
+ *
+ * Bukti format Alight Motion (template 208, dicek 19 Des 2026):
+ * - `scene.root.layers[]` urut depan-ke-belakang; gambar dari belakang:
+ *   urutkan z menaik, lalu indeks array menurun.
+ * - `prelude.acLayerToScreen` matriks 4x4 row-major yang memetakan
+ *   koordinat normal layer (0..1, 0..1) ke koordinat normal layar:
+ *   layarX = m[0]*u + m[1]*v + m[3], layarY = m[4]*u + m[5]*v + m[7].
+ *   Terbukti: titik tengah layer (0.5,0.5) selalu mendarat tepat di
+ *   `acLayerCenterNorm`, dan simulasi render Python cocok dengan frame
+ *   preview template (selain efek shader).
+ * - Nilai animasi di-bake per frame di tracks.bin.gz (Float32 LE):
+ *   referensi {t, s} dibaca buf[t + frameRelatif * s + i].
+ */
+
+/** Transformasi affine 2D: x' = a*x + b*y + tx, y' = c*x + d*y + ty. */
+data class Affine(
+    val a: Float, val b: Float, val tx: Float,
+    val c: Float, val d: Float, val ty: Float
+) {
+    fun mapX(x: Float, y: Float): Float = a * x + b * y + tx
+    fun mapY(x: Float, y: Float): Float = c * x + d * y + ty
+
+    companion object {
+        val IDENTITY = Affine(1f, 0f, 0f, 0f, 1f, 0f)
+
+        /** Matriks 4x4 row-major acLayerToScreen -> affine normal-ke-normal. */
+        fun fromMatrix16(m: FloatArray): Affine {
+            if (m.size < 8) return IDENTITY
+            return Affine(m[0], m[1], m[3], m[4], m[5], m[7])
+        }
+    }
+}
+
+/** Referensi track animasi per frame di tracks.bin.gz. */
+data class TrackRef(val offset: Int, val stride: Int) {
+    /** Indeks float pertama untuk frame relatif [relFrame], aman dari overflow. */
+    fun indexAt(relFrame: Int, bufferSize: Int): Int {
+        val rel = max(0, relFrame)
+        val idx = offset.toLong() + rel.toLong() * stride.toLong()
+        val maxIdx = max(0, bufferSize - stride)
+        return idx.coerceIn(0L, maxIdx.toLong()).toInt()
+    }
+}
+
+/** Kunci urutan gambar layer: z menaik, pinnedLast paling depan, indeks menurun. */
+data class LayerOrderKey(val pinnedLast: Boolean, val z: Int, val index: Int) :
+    Comparable<LayerOrderKey> {
+    override fun compareTo(other: LayerOrderKey): Int {
+        if (pinnedLast != other.pinnedLast) return if (pinnedLast) 1 else -1
+        if (z != other.z) return z.compareTo(other.z)
+        return other.index.compareTo(index)
+    }
+}
+
+/** Frame scene pada waktu tertentu (mikrodetik), dibatasi [0, totalFrames-1]. */
+fun sceneFrameAt(timeUs: Long, sceneFps: Int, totalFrames: Int): Int {
+    if (totalFrames <= 0 || sceneFps <= 0) return 0
+    val frame = floor(timeUs.toDouble() * sceneFps / 1_000_000.0).toInt()
+    return frame.coerceIn(0, totalFrames - 1)
+}
+
+/**
+ * Ukuran output export: perkecil proporsional, sisi panjang maks 1280,
+ * sisi pendek maks 720 (setara 720x1280), tidak pernah upscale, genap.
+ */
+fun outputSize(sceneWidth: Int, sceneHeight: Int): Pair<Int, Int> {
+    val w = max(2, sceneWidth)
+    val h = max(2, sceneHeight)
+    val longSide = max(w, h).toFloat()
+    val shortSide = min(w, h).toFloat()
+    var scale = min(1280f / longSide, 720f / shortSide)
+    if (scale > 1f) scale = 1f
+    fun even(v: Float): Int {
+        val r = (v * scale).roundToInt()
+        val e = if (r % 2 == 0) r else r - 1
+        return max(144, e)
+    }
+    return even(w.toFloat()) to even(h.toFloat())
+}
+
+/** Bitrate video kasar untuk AVC 30fps, dibatasi 2..12 Mbps. */
+fun videoBitrate(width: Int, height: Int, fps: Int): Int {
+    val bps = (width.toLong() * height * fps * 0.18).toLong()
+    return bps.coerceIn(2_000_000L, 12_000_000L).toInt()
+}
+
+/** Satu segmen foto pada mode sederhana. */
+data class SlotSegment(val photoIndex: Int, val startUs: Long, val endUs: Long) {
+    val durationUs: Long get() = max(1L, endUs - startUs)
+}
+
+/**
+ * Bangun segmen mode sederhana dari start_us tiap slot.
+ * - Foto pertama selalu mulai di 0 (tidak ada layar hitam di awal).
+ * - Slot dengan start sama (kolase) dibagi rata sampai start berbeda berikutnya.
+ * - Data tidak valid -> bagi rata durasi ke semua foto.
+ */
+fun buildSlotSegments(startsUs: List<Long>, durationUs: Long, photoCount: Int): List<SlotSegment> {
+    val count = max(1, photoCount)
+    val duration = max(1_000_000L, durationUs)
+    val usable = startsUs.size == count && startsUs.all { it in 0..duration }
+    val starts: List<Long> = if (usable) {
+        startsUs.map { it.coerceIn(0L, duration) }
+    } else {
+        (0 until count).map { duration * it / count }
+    }
+    // Urutkan indeks foto berdasarkan start, urutan asli jadi penentu seri.
+    val order = (0 until count).sortedWith(compareBy({ starts[it] }, { it }))
+    val segments = mutableListOf<SlotSegment>()
+    var i = 0
+    while (i < order.size) {
+        // Kelompok dengan start yang sama.
+        var j = i
+        while (j + 1 < order.size && starts[order[j + 1]] == starts[order[i]]) j++
+        val groupStart = if (i == 0) 0L else starts[order[i]]
+        val groupEnd = if (j + 1 < order.size) starts[order[j + 1]] else duration
+        val groupSize = j - i + 1
+        val span = max(groupSize.toLong(), groupEnd - groupStart)
+        for (k in 0 until groupSize) {
+            val segStart = groupStart + span * k / groupSize
+            val segEnd = if (k == groupSize - 1) groupEnd else groupStart + span * (k + 1) / groupSize
+            segments += SlotSegment(order[i + k], segStart, max(segStart + 1, segEnd))
+        }
+        i = j + 1
+    }
+    // Pastikan menutup sampai akhir durasi.
+    if (segments.isNotEmpty() && segments.last().endUs < duration) {
+        val last = segments.last()
+        segments[segments.lastIndex] = last.copy(endUs = duration)
+    }
+    return segments
+}
+
+/** Indeks segmen aktif pada waktu [timeUs]. */
+fun segmentIndexAt(segments: List<SlotSegment>, timeUs: Long): Int {
+    if (segments.isEmpty()) return 0
+    var idx = 0
+    for (i in segments.indices) {
+        if (timeUs >= segments[i].startUs) idx = i else break
+    }
+    return idx
+}
+
+/** Alpha crossfade foto masuk (0..1) pada awal segmen; 1 bila tidak fade. */
+fun crossfadeAlpha(segment: SlotSegment, timeUs: Long, fadeUs: Long = 350_000L): Float {
+    val into = timeUs - segment.startUs
+    if (into <= 0) return 0f
+    if (into >= fadeUs) return 1f
+    return into.toFloat() / fadeUs.toFloat()
+}
+
+/** Skala Ken Burns pelan: genap zoom-in 1.00->1.07, ganjil zoom-out. */
+fun kenBurnsScale(photoIndex: Int, progress: Float): Float {
+    val p = progress.coerceIn(0f, 1f)
+    return if (photoIndex % 2 == 0) 1f + 0.07f * p else 1.07f - 0.07f * p
+}
+
+data class CropRect(val left: Int, val top: Int, val right: Int, val bottom: Int) {
+    val width: Int get() = right - left
+    val height: Int get() = bottom - top
+}
+
+/** Rect crop tengah (cover) dari sumber supaya aspeknya = [targetAspect] (w/h). */
+fun coverCropRect(srcWidth: Int, srcHeight: Int, targetAspect: Float): CropRect {
+    val sw = max(1, srcWidth)
+    val sh = max(1, srcHeight)
+    if (targetAspect <= 0f) return CropRect(0, 0, sw, sh)
+    val srcAspect = sw.toFloat() / sh.toFloat()
+    return if (srcAspect > targetAspect) {
+        val w = max(1, (sh * targetAspect).roundToInt()).coerceAtMost(sw)
+        val left = (sw - w) / 2
+        CropRect(left, 0, left + w, sh)
+    } else {
+        val h = max(1, (sw / targetAspect).roundToInt()).coerceAtMost(sh)
+        val top = (sh - h) / 2
+        CropRect(0, top, sw, top + h)
+    }
+}
+
+/** Nama efek Alight Motion yang enak dibaca user. */
+fun prettyEffectName(effectId: String): String {
+    val raw = effectId.substringAfterLast('.').lowercase()
+    val known = mapOf(
+        "tile" to "Tile (pola berulang)",
+        "motionblur2" to "Motion Blur",
+        "motionblur3" to "Motion Blur",
+        "motionblur4" to "Motion Blur",
+        "wavewarp2" to "Wave Warp",
+        "gaussianblur" to "Gaussian Blur",
+        "circularripple2" to "Circular Ripple",
+        "lift" to "Lift",
+        "wipe2" to "Wipe",
+        "transform" to "Transform effect",
+        "pixelate2" to "Pixelate",
+        "lumakey3" to "Luma Key",
+        "flip3" to "Flip",
+        "exposure" to "Exposure",
+        "satvib" to "Saturation/Vibrance",
+        "displacemap3" to "Displacement Map",
+        "rgbsep" to "RGB Split",
+        "sharpen" to "Sharpen",
+        "hueshift" to "Hue Shift",
+        "vignette" to "Vignette",
+        "squeeze" to "Squeeze",
+        "fourcolorgradient" to "Four Color Gradient",
+        "shadow" to "Shadow",
+        "chromaticaberration" to "Chromatic Aberration",
+        "glow" to "Glow",
+        "blur" to "Blur"
+    )
+    known[raw]?.let { return it }
+    val cleaned = raw.trimEnd { it.isDigit() }
+    if (cleaned.isEmpty()) return raw
+    return cleaned.replaceFirstChar { it.uppercase() }
+}

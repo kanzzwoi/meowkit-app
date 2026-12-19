@@ -1,36 +1,45 @@
 package id.meowku.meowkit.render
 
+import android.content.Context
 import android.net.Uri
 import id.meowku.meowkit.data.TemplateItem
 
 /**
- * Modul render template di HP.
+ * Modul render template di HP (v0.2.0).
  *
- * Riset format template (scene CapCut / Alight Motion) masih berjalan terpisah.
- * Begitu formatnya terbukti, implementasi nyata masuk ke package ini tanpa
- * mengubah UI: cukup ganti [TemplateRendererProvider.current].
+ * - Alight Motion: subset layer dirender native dari data job template
+ *   (timing, urutan, opacity, transform, fill media/warna/gradien);
+ *   efek shader yang belum didukung didaftar jujur di UI.
+ * - CapCut / fallback: mode sederhana mengikuti timing slot.
+ * Export MP4 nyata lewat MediaCodec, musik template ikut di-mux.
  */
 interface TemplateRenderer {
-    /** true kalau renderer scene sudah tersedia di build ini. */
-    val isAvailable: Boolean
+    /** Baca rencana render (mode, efek belum didukung, musik) untuk UI. */
+    suspend fun loadPlan(template: TemplateItem): RenderPlan
 
-    /** Pesan jujur untuk user kalau belum tersedia. */
-    val unavailableMessage: String
-
-    suspend fun render(template: TemplateItem, photos: List<Uri>): Result<Uri>
+    /** Export video ke galeri. [onProgress] persen 0..100 + label tahap. */
+    suspend fun export(
+        context: Context,
+        template: TemplateItem,
+        plan: RenderPlan,
+        photos: List<Uri>,
+        onProgress: (percent: Int, stage: String) -> Unit
+    ): ExportResult
 }
 
-object UnavailableRenderer : TemplateRenderer {
-    override val isAvailable: Boolean = false
-    override val unavailableMessage: String =
-        "Render template langsung di HP masih dalam pengerjaan dan belum " +
-            "tersedia di versi ini. Kamu sudah bisa pilih foto dan lihat " +
-            "urutannya di sini; tombol export akan aktif begitu renderernya jadi."
+object NativeRenderer : TemplateRenderer {
+    override suspend fun loadPlan(template: TemplateItem): RenderPlan =
+        TemplateJob.loadPlan(template)
 
-    override suspend fun render(template: TemplateItem, photos: List<Uri>): Result<Uri> =
-        Result.failure(IllegalStateException(unavailableMessage))
+    override suspend fun export(
+        context: Context,
+        template: TemplateItem,
+        plan: RenderPlan,
+        photos: List<Uri>,
+        onProgress: (percent: Int, stage: String) -> Unit
+    ): ExportResult = VideoExporter.export(context, template, plan, photos, onProgress)
 }
 
 object TemplateRendererProvider {
-    val current: TemplateRenderer = UnavailableRenderer
+    val current: TemplateRenderer = NativeRenderer
 }
