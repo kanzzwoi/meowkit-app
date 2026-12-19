@@ -120,10 +120,11 @@ object VideoExporter {
             }
 
             var audioFile: File? = null
-            if (effectivePlan.audioUrl != null) {
+            val audioUrl = effectivePlan.audioUrl
+            if (audioUrl != null) {
                 onProgress(8, "Mengunduh musik template…")
                 try {
-                    val bytes = TemplateJob.downloadBytes(effectivePlan.audioUrl)
+                    val bytes = TemplateJob.downloadBytes(audioUrl)
                     audioTemp.writeBytes(bytes)
                     audioFile = audioTemp
                 } catch (e: CancellationException) {
