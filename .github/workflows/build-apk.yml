@@ -54,6 +54,14 @@ jobs:
           cp app/build/outputs/apk/release/app-release.apk dist/meowkit-v0.2.1.apk
           ls -lh dist/
 
+      - name: Verifikasi tanda tangan release key
+        run: |
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$APKSIGNER" verify --print-certs dist/meowkit-v0.2.1.apk | tee /tmp/certs.txt
+          DIGEST=$(grep -i "SHA-256 digest" /tmp/certs.txt | head -1 | sed 's/.*: //' | tr -d ': ' | tr 'A-F' 'a-f')
+          echo "Signer SHA-256: $DIGEST"
+          test "$DIGEST" = "922907ccfa442d90b505b777461b9f2004ba6255b880f2e2abfdc41fa8ddfa01"
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
