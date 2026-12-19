@@ -33,6 +33,8 @@ data class TemplateItem(
 ) {
     val coverUrl: String get() = "$BASE/api/t/$id/cover"
     val previewUrl: String get() = "$BASE/api/t/$id/preview"
+    /** URL media bawaan template (foto slot/overlay/musik) per material id. */
+    fun mediaUrl(materialId: String): String = "$BASE/api/t/$id/media/$materialId"
     val appLabel: String get() = if (app == "capcut") "CapCut" else "Alight Motion"
     val durationLabel: String
         get() {
