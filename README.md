@@ -1,14 +1,14 @@
 # Meowkit (Android)
 
-Aplikasi Android Meowkit v0.2.1 — Kotlin + Jetpack Compose, package `id.meowku.meowkit`.
+Aplikasi Android Meowkit v0.2.2 — Kotlin + Jetpack Compose, package `id.meowku.meowkit`.
 
-Unduh APK: lihat halaman **Releases** repo ini (`meowkit-v0.2.1.apk`), lalu install di HP.
+Unduh APK: lihat halaman **Releases** repo ini (`meowkit-v0.2.2.apk`), lalu install di HP.
 Kalau Android minta izin "install dari sumber tidak dikenal", izinkan untuk browser/file manager yang kamu pakai membuka APK-nya.
 
 ## Isi aplikasi
 
 - **Tab Beranda** — WebView ke https://meowkit.zone.id (JavaScript + DOM storage aktif,
-  user-agent ditambah penanda `MeowkitApp/0.2.1` supaya web bisa mendeteksi aplikasi).
+  user-agent ditambah penanda `MeowkitApp/0.2.2` supaya web bisa mendeteksi aplikasi).
   Unduhan dari web (downloader, HD Video, dll) disimpan ke folder **Download** HP,
   termasuk unduhan blob. Upload file dari galeri didukung (file chooser WebView).
   Tombol back mundur di WebView dulu, baru keluar aplikasi.
@@ -98,7 +98,7 @@ app/src/main/java/id/meowku/meowkit/
 Tidak perlu Android Studio: setiap push ke branch `main` menjalankan workflow
 `.github/workflows/build-apk.yml` di GitHub Actions (JDK 17, unit test,
 `./gradlew assembleRelease`), mengunggah artifact, dan membuat/memperbarui
-GitHub Release `v0.2.1` berisi `meowkit-v0.2.1.apk`.
+GitHub Release `v0.2.2` berisi `meowkit-v0.2.2.apk`.
 
 Build lokal (kalau punya JDK 17 + Android SDK):
 

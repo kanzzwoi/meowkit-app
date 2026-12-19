@@ -19,6 +19,7 @@ import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
+import android.webkit.WebSettings
 import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -52,16 +53,41 @@ import java.io.File
 import java.io.FileOutputStream
 
 const val MEOWKIT_WEB_URL = "https://meowkit.zone.id"
-const val APP_USER_AGENT_MARKER = "MeowkitApp/0.2.1"
+
+/** Host yang boleh dimuat sebagai halaman di dalam WebView aplikasi. */
+private const val MEOWKIT_HOST = "meowkit.zone.id"
+
+/** Batas base64 jembatan unduhan blob (±150 MB berkas). */
+private const val MAX_BASE64_CHARS = 200_000_000
+
+/** Ekstensi yang tidak pernah diunduh aplikasi (berkas install/eksekusi). */
+private val BLOCKED_DOWNLOAD_EXTENSIONS =
+    setOf("apk", "aab", "xapk", "apks", "exe", "msi", "dex", "jar", "sh", "bat")
+
+private fun isBlockedDownloadName(fileName: String): Boolean =
+    fileName.substringAfterLast('.', "").lowercase() in BLOCKED_DOWNLOAD_EXTENSIONS
+
+private fun isMeowkitHost(host: String?): Boolean =
+    host != null && (host == MEOWKIT_HOST || host.endsWith(".$MEOWKIT_HOST"))
+
+const val APP_USER_AGENT_MARKER = "MeowkitApp/0.2.2"
 
 /** Jembatan JS untuk unduhan blob: (hasil fitur downloader/HD di web). */
 class BlobDownloadBridge(private val context: Context) {
     @JavascriptInterface
     fun saveBase64(fileName: String, mimeType: String, base64Data: String) {
         try {
-            val bytes = Base64.decode(base64Data, Base64.DEFAULT)
+            // Jembatan ini hanya untuk hasil unduhan media dari web Meowkit:
+            // batasi ukuran dan tolak berkas yang bisa dieksekusi/diinstall.
+            if (base64Data.length > MAX_BASE64_CHARS) {
+                throw IllegalStateException("File terlalu besar untuk diunduh dari aplikasi")
+            }
             val safeName = fileName.ifBlank { "meowkit-unduhan" }
                 .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+            if (isBlockedDownloadName(safeName)) {
+                throw IllegalStateException("Jenis file ini tidak diunduh dari aplikasi")
+            }
+            val bytes = Base64.decode(base64Data, Base64.DEFAULT)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val values = ContentValues().apply {
                     put(MediaStore.Downloads.DISPLAY_NAME, safeName)
@@ -128,6 +154,20 @@ fun WebScreen(isActiveTab: Boolean) {
             settings.mediaPlaybackRequiresUserGesture = false
             settings.loadWithOverviewMode = true
             settings.useWideViewPort = true
+            // WebView hanya memuat web Meowkit lewat HTTPS: akses berkas lokal,
+            // konten campuran, dan jendela popup otomatis dimatikan.
+            settings.allowFileAccess = false
+            settings.allowContentAccess = false
+            @Suppress("DEPRECATION")
+            settings.allowFileAccessFromFileURLs = false
+            @Suppress("DEPRECATION")
+            settings.allowUniversalAccessFromFileURLs = false
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            settings.javaScriptCanOpenWindowsAutomatically = false
+            settings.setSupportMultipleWindows(false)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                settings.safeBrowsingEnabled = true
+            }
             settings.userAgentString = settings.userAgentString + " " + APP_USER_AGENT_MARKER
 
             addJavascriptInterface(BlobDownloadBridge(context), "MeowkitBridge")
@@ -137,18 +177,37 @@ fun WebScreen(isActiveTab: Boolean) {
                     view: WebView,
                     request: WebResourceRequest
                 ): Boolean {
-                    val url = request.url.toString()
-                    if (url.startsWith("http://") || url.startsWith("https://")) {
-                        return false // tetap di dalam aplikasi
+                    val uri = request.url
+                    val url = uri.toString()
+                    // Iframe/embed (mis. pemutar) bukan navigasi halaman utama.
+                    if (!request.isForMainFrame) return false
+                    if (uri.scheme == "https" && isMeowkitHost(uri.host)) {
+                        return false // halaman Meowkit tetap di dalam aplikasi
                     }
-                    // skema lain (whatsapp:, intent:, dll) lempar ke aplikasi luar
-                    return try {
-                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                        true
-                    } catch (e: Exception) {
-                        Toast.makeText(context, "Tidak ada aplikasi untuk membuka tautan itu", Toast.LENGTH_SHORT).show()
-                        true
+                    if (uri.scheme == "https" || uri.scheme == "http") {
+                        // Tautan ke situs luar dibuka di browser, tidak dimuat
+                        // di WebView aplikasi.
+                        return try {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, uri))
+                            true
+                        } catch (e: Exception) {
+                            Toast.makeText(context, "Tidak ada browser untuk membuka tautan itu", Toast.LENGTH_SHORT).show()
+                            true
+                        }
                     }
+                    // Skema komunikasi umum boleh dilempar ke aplikasi luar;
+                    // skema lain (intent:, file:, javascript:, data:) diblokir.
+                    if (uri.scheme in setOf("tel", "mailto", "sms", "whatsapp", "tg")) {
+                        return try {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                            true
+                        } catch (e: Exception) {
+                            Toast.makeText(context, "Tidak ada aplikasi untuk membuka tautan itu", Toast.LENGTH_SHORT).show()
+                            true
+                        }
+                    }
+                    Toast.makeText(context, "Tautan ini tidak dibuka dari aplikasi", Toast.LENGTH_SHORT).show()
+                    return true
                 }
 
                 override fun onReceivedError(
@@ -191,10 +250,22 @@ fun WebScreen(isActiveTab: Boolean) {
 
             setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
                 val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
-                if (url.startsWith("blob:")) {
-                    downloadBlob(this, url, fileName)
-                } else {
-                    downloadWithManager(context, url, userAgent, fileName, mimeType)
+                when {
+                    isBlockedDownloadName(fileName) -> Toast.makeText(
+                        context,
+                        "Jenis file ini tidak diunduh dari aplikasi",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    url.startsWith("blob:") -> downloadBlob(this, url, fileName)
+                    // Unduhan berkas yang user picu dari fitur web (termasuk
+                    // /api/download) tetap jalan selama HTTPS.
+                    url.startsWith("https://") ->
+                        downloadWithManager(context, url, userAgent, fileName, mimeType)
+                    else -> Toast.makeText(
+                        context,
+                        "Unduhan ini tidak didukung dari aplikasi",
+                        Toast.LENGTH_SHORT
+                    ).show()
                 }
             }
 
@@ -255,8 +326,11 @@ private fun downloadWithManager(
         val request = DownloadManager.Request(Uri.parse(url)).apply {
             setMimeType(mimeType)
             addRequestHeader("User-Agent", userAgent ?: APP_USER_AGENT_MARKER)
-            CookieManager.getInstance().getCookie(url)?.let {
-                addRequestHeader("Cookie", it)
+            // Cookie sesi hanya diteruskan ke host Meowkit sendiri.
+            if (isMeowkitHost(Uri.parse(url).host)) {
+                CookieManager.getInstance().getCookie(url)?.let {
+                    addRequestHeader("Cookie", it)
+                }
             }
             setTitle(fileName)
             setDescription("Mengunduh dari Meowkit")

@@ -483,7 +483,7 @@ object TemplateJob {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 15_000
             readTimeout = 60_000
-            setRequestProperty("User-Agent", "MeowkitApp/0.2.1 (Android)")
+            setRequestProperty("User-Agent", "MeowkitApp/0.2.2 (Android)")
             // Minta tanpa kompresi transport; file .gz tetap .gz apa adanya.
             setRequestProperty("Accept-Encoding", "identity")
         }
