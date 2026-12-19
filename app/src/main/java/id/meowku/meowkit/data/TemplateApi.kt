@@ -20,7 +20,12 @@ data class TemplateItem(
     val coverUrl: String get() = "$BASE/api/t/$id/cover"
     val previewUrl: String get() = "$BASE/api/t/$id/preview"
     val appLabel: String get() = if (app == "capcut") "CapCut" else "Alight Motion"
-    val durationLabel: String get() = "${durationS.toInt()} dtk"
+    val durationLabel: String
+        get() {
+            val total = durationS.toInt()
+            return if (total >= 60) "${total / 60}:${(total % 60).toString().padStart(2, '0')}"
+            else "$total dtk"
+        }
 
     companion object {
         const val BASE = "https://templateviral.web.id"
@@ -35,18 +40,22 @@ data class TemplatePage(
 
 /**
  * Katalog template diambil langsung dari API templateviral, tidak ditanam di APK.
- * GET https://templateviral.web.id/api/templates?limit=30&offset={n}
+ * GET https://templateviral.web.id/api/templates?limit=60&offset={n}
+ * (server membatasi limit maks 60 per halaman; katalog penuh diambil
+ * halaman demi halaman sampai `next` kosong.)
  */
 object TemplateApi {
 
-    suspend fun fetchPage(offset: Int, limit: Int = 30): TemplatePage =
+    const val PAGE_SIZE = 60
+
+    suspend fun fetchPage(offset: Int, limit: Int = PAGE_SIZE): TemplatePage =
         withContext(Dispatchers.IO) {
             val url = URL("${TemplateItem.BASE}/api/templates?limit=$limit&offset=$offset")
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 connectTimeout = 15_000
                 readTimeout = 20_000
                 setRequestProperty("Accept", "application/json")
-                setRequestProperty("User-Agent", "MeowkitApp/0.2.2 (Android)")
+                setRequestProperty("User-Agent", "MeowkitApp/0.3.0 (Android)")
             }
             try {
                 val code = conn.responseCode
