@@ -1,14 +1,14 @@
 # Meowkit (Android)
 
-Aplikasi Android Meowkit v0.2.0 — Kotlin + Jetpack Compose, package `id.meowku.meowkit`.
+Aplikasi Android Meowkit v0.2.1 — Kotlin + Jetpack Compose, package `id.meowku.meowkit`.
 
-Unduh APK: lihat halaman **Releases** repo ini (`meowkit-v0.2.0.apk`), lalu install di HP.
+Unduh APK: lihat halaman **Releases** repo ini (`meowkit-v0.2.1.apk`), lalu install di HP.
 Kalau Android minta izin "install dari sumber tidak dikenal", izinkan untuk browser/file manager yang kamu pakai membuka APK-nya.
 
 ## Isi aplikasi
 
 - **Tab Beranda** — WebView ke https://meowkit.zone.id (JavaScript + DOM storage aktif,
-  user-agent ditambah penanda `MeowkitApp/0.2.0` supaya web bisa mendeteksi aplikasi).
+  user-agent ditambah penanda `MeowkitApp/0.2.1` supaya web bisa mendeteksi aplikasi).
   Unduhan dari web (downloader, HD Video, dll) disimpan ke folder **Download** HP,
   termasuk unduhan blob. Upload file dari galeri didukung (file chooser WebView).
   Tombol back mundur di WebView dulu, baru keluar aplikasi.
@@ -62,10 +62,10 @@ diam-diam hilang.
   tambahan juga belum dirender — semuanya didaftar di aplikasi.
 - Filter dan pencarian template bekerja client-side atas halaman katalog yang
   sudah dimuat (aplikasi otomatis mengambil halaman berikutnya bila hasil sedikit).
-- APK ditandatangani **debug key** (bukan keystore rilis), supaya bisa langsung
-  diinstall dari GitHub Release. Konsekuensinya: update versi berikutnya harus
-  ditandatangani key yang sama, atau uninstall dulu sebelum install versi baru
-  bila key-nya diganti.
+- Sejak v0.2.1 APK ditandatangani **release key** resmi. Pengguna v0.2.0
+  (debug key) harus **uninstall dulu** sebelum install v0.2.1 karena kunci
+  tanda tangannya berubah dan Android menolak menimpa aplikasi beda key.
+  Update berikutnya bisa langsung timpa selama key-nya sama.
 
 ## Arsitektur
 
@@ -98,7 +98,7 @@ app/src/main/java/id/meowku/meowkit/
 Tidak perlu Android Studio: setiap push ke branch `main` menjalankan workflow
 `.github/workflows/build-apk.yml` di GitHub Actions (JDK 17, unit test,
 `./gradlew assembleRelease`), mengunggah artifact, dan membuat/memperbarui
-GitHub Release `v0.2.0` berisi `meowkit-v0.2.0.apk`.
+GitHub Release `v0.2.1` berisi `meowkit-v0.2.1.apk`.
 
 Build lokal (kalau punya JDK 17 + Android SDK):
 
@@ -106,3 +106,15 @@ Build lokal (kalau punya JDK 17 + Android SDK):
 ./gradlew assembleRelease
 # hasil: app/build/outputs/apk/release/app-release.apk
 ```
+
+## Signing release
+
+APK rilis ditandatangani release key yang keystore dan password-nya hanya
+tersimpan sebagai GitHub Actions secrets repo ini (`KEYSTORE_BASE64`,
+`KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`). Workflow men-decode
+keystore ke file sementara di runner saat build; tidak ada key atau password
+di repo. Build lokal tanpa secrets otomatis memakai debug key.
+
+**Jangan hapus secrets itu.** Kalau keystore/password hilang, aplikasi tidak
+bisa lagi di-update dengan identitas tanda tangan yang sama dan pengguna
+harus uninstall-install ulang untuk key baru.
