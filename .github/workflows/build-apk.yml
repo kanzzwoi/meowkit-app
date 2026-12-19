@@ -51,13 +51,13 @@ jobs:
       - name: Siapkan nama file APK
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk dist/meowkit-v0.6.3.apk
+          cp app/build/outputs/apk/release/app-release.apk dist/meowkit-v0.6.4.apk
           ls -lh dist/
 
       - name: Verifikasi tanda tangan release key
         run: |
           APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
-          "$APKSIGNER" verify --print-certs dist/meowkit-v0.6.3.apk | tee /tmp/certs.txt
+          "$APKSIGNER" verify --print-certs dist/meowkit-v0.6.4.apk | tee /tmp/certs.txt
           DIGEST=$(grep -i "SHA-256 digest" /tmp/certs.txt | head -1 | sed 's/.*: //' | tr -d ': ' | tr 'A-F' 'a-f')
           echo "Signer SHA-256: $DIGEST"
           test "$DIGEST" = "922907ccfa442d90b505b777461b9f2004ba6255b880f2e2abfdc41fa8ddfa01"
@@ -65,23 +65,21 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: meowkit-v0.6.3-apk
-          path: dist/meowkit-v0.6.3.apk
+          name: meowkit-v0.6.4-apk
+          path: dist/meowkit-v0.6.4.apk
 
-      - name: Buat / perbarui GitHub Release v0.6.3
+      - name: Buat / perbarui GitHub Release v0.6.4
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.6.3
-          name: Meowkit v0.6.3
+          tag_name: v0.6.4
+          name: Meowkit v0.6.4
           body: |
-            Aplikasi Android Meowkit v0.6.3 — kelas layer Alight Motion yang sebelumnya hilang kini dirender, efek pendekatan CapCut diperbaiki dari parameter draft aslinya.
+            Aplikasi Android Meowkit v0.6.4 — total template selalu terlihat di katalog.
 
-            - Alight Motion: bentuk sdf (garis/outline + fill), poly, copies (penggandaan layer), clips (anak di dalam bentuk induk), blend fallback untuk mode tanpa shader blend asli, blendShader fallback, pinnedLast + track z, dan warna fill/stroke yang bisa beranimasi kini dirender. Drawing di katalog semuanya kosong (tidak menggambar apa pun).
-            - CapCut mode pendekatan: alias efek bahasa Inggris (Magnifying Glass, Screen Pulse, Ripple, dll) kini terpetakan; Ruang Berputar, Ritme Layar, Pantulan, Peregangan Piksel, Kaca Pembesar, Kabur Miring, Guncang, dan Riak memakai parameter draft (keyframe intensity/size/rotate/distortion/speed) dengan clamp yang terbukti dari frame referensi, bukan tebakan bebas.
-            - Yang belum bisa ditiru tetap dilabeli per template di Detail aplikasi (mis. Border Elektrik/Electro Border, Astral, Kilauan/Sparkle, Gempa Matahari, LUT/HSL/kurva warna, font asli teks, overlay compound) — tidak hilang diam-diam. Ini bukan mesin CapCut/Alight Motion asli, jadi sebagian efek khusus masih bisa berbeda dari templateviral.
+            - Jumlah template kini menempel di baris filter yang tetap tampil saat scroll, mengikuti filter CapCut/Alight Motion dan pencarian aktif.
             - Izin tetap hanya INTERNET dan ACCESS_NETWORK_STATE.
 
             Pengguna v0.2.1 ke atas bisa langsung install menimpa (release key sama). Pengguna v0.2.0 (debug key) tetap harus uninstall dulu.
 
-            Install: unduh `meowkit-v0.6.3.apk`, buka file-nya, izinkan install dari sumber tidak dikenal bila diminta Android.
-          files: dist/meowkit-v0.6.3.apk
+            Install: unduh `meowkit-v0.6.4.apk`, buka file-nya, izinkan install dari sumber tidak dikenal bila diminta Android.
+          files: dist/meowkit-v0.6.4.apk

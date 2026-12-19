@@ -324,14 +324,23 @@ color = Mk.Ink,
                     }
                 }
             }
-            if (state.query.isNotBlank() || state.filter != TemplateFilter.SEMUA) {
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    "${visible.size} template cocok",
-                    fontSize = 12.sp,
-                    color = Mk.Muted
-                )
-            }
+            // Total template selalu terlihat, menempel di baris filter yang
+            // tetap tampil saat header menyusut karena scroll.
+            Spacer(Modifier.height(6.dp))
+            Text(
+                when {
+                    state.total > 0 && !state.fullyLoaded ->
+                        "Memuat ${state.items.size} dari ${state.total} template…"
+                    state.query.isNotBlank() -> "${visible.size} hasil pencarian"
+                    state.filter == TemplateFilter.CAPCUT -> "${visible.size} template CapCut"
+                    state.filter == TemplateFilter.ALIGHT -> "${visible.size} template Alight Motion"
+                    state.total > 0 -> "${state.total} template"
+                    else -> "${visible.size} template"
+                },
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = Mk.Muted
+            )
         }
 
         when {
