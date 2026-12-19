@@ -222,3 +222,66 @@ fun prettyEffectName(effectId: String): String {
     if (cleaned.isEmpty()) return raw
     return cleaned.replaceFirstChar { it.uppercase() }
 }
+
+/** Ukuran preview editor: lebih kecil dari export demi kelancaran di HP. */
+fun previewSize(sceneWidth: Int, sceneHeight: Int): Pair<Int, Int> {
+    val w = max(2, sceneWidth)
+    val h = max(2, sceneHeight)
+    val scale = min(640f / max(w, h).toFloat(), 360f / min(w, h).toFloat())
+    val s = if (scale > 1f) 1f else scale
+    fun even(v: Float): Int {
+        val r = (v * s).roundToInt()
+        val e = if (r % 2 == 0) r else r - 1
+        return max(96, e)
+    }
+    return even(w.toFloat()) to even(h.toFloat())
+}
+
+/** Format waktu editor m:ss, mis. 0:07 / 1:05. */
+fun formatTimeLabel(seconds: Double): String {
+    val total = max(0, seconds.toInt())
+    return "${total / 60}:${(total % 60).toString().padStart(2, '0')}"
+}
+
+/**
+ * Nilai satu parameter efek/prelude: konstan atau track per frame.
+ * [components] = jumlah float per nilai (1 = skalar/bool/int, 2 = vec2,
+ * 3 = vec3, 4 = vec4, 16 = mat4).
+ */
+class ParamValue(
+    val type: String,
+    val components: Int,
+    val constValues: FloatArray?,
+    val track: TrackRef?
+) {
+    /** Nilai pada frame relatif layer; array baru ukuran [components]. */
+    fun at(relFrame: Int, tracks: FloatArray?): FloatArray {
+        val out = FloatArray(components)
+        val ref = track
+        if (ref != null && tracks != null && tracks.isNotEmpty()) {
+            val base = ref.indexAt(relFrame, tracks.size)
+            for (i in 0 until components) {
+                out[i] = if (base + i < tracks.size) tracks[base + i] else 0f
+            }
+            return out
+        }
+        constValues?.copyInto(out, 0, 0, min(components, constValues.size))
+        return out
+    }
+
+    fun scalarAt(relFrame: Int, tracks: FloatArray?): Float = at(relFrame, tracks)[0]
+
+    fun boolAt(relFrame: Int, tracks: FloatArray?): Boolean =
+        scalarAt(relFrame, tracks) > 0.5f
+
+    val needsTracks: Boolean get() = track != null
+}
+
+/** Jumlah komponen dari nama tipe parameter server. */
+fun paramComponents(type: String): Int = when (type.lowercase()) {
+    "vec2" -> 2
+    "vec3" -> 3
+    "vec4", "color" -> 4
+    "mat4" -> 16
+    else -> 1
+}
