@@ -29,34 +29,51 @@ jobs:
           chmod +x gradlew
           ./gradlew testReleaseUnitTest --stacktrace
 
-      - name: Build release APK (debug signing, lihat README)
+      - name: Decode release keystore dari secrets
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "Secret KEYSTORE_BASE64 kosong, berhenti." >&2
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/meowkit-release.p12"
+          chmod 600 "$RUNNER_TEMP/meowkit-release.p12"
+
+      - name: Build release APK (release signing)
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/meowkit-release.p12
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: ./gradlew assembleRelease --stacktrace
 
       - name: Siapkan nama file APK
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk dist/meowkit-v0.2.0.apk
+          cp app/build/outputs/apk/release/app-release.apk dist/meowkit-v0.2.1.apk
           ls -lh dist/
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: meowkit-v0.2.0-apk
-          path: dist/meowkit-v0.2.0.apk
+          name: meowkit-v0.2.1-apk
+          path: dist/meowkit-v0.2.1.apk
 
-      - name: Buat / perbarui GitHub Release v0.2.0
+      - name: Buat / perbarui GitHub Release v0.2.1
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.2.0
-          name: Meowkit v0.2.0
+          tag_name: v0.2.1
+          name: Meowkit v0.2.1
           body: |
-            Aplikasi Android Meowkit v0.2.0 — sekarang bisa export template jadi video langsung di HP.
+            Aplikasi Android Meowkit v0.2.1 — sama seperti v0.2.0, sekarang ditandatangani release key resmi.
 
             - Tab Beranda: web Meowkit (meowkit.zone.id) di dalam aplikasi, unduhan masuk folder Download.
             - Tab Template: katalog template viral + preview video + pilih foto sesuai slot.
-            - **Export template (baru):** template Alight Motion dirender mengikuti gerakan, timing, dan susunan layer aslinya (subset native); template CapCut memakai mode sederhana mengikuti timing slot. Musik template ikut masuk video. Hasil MP4 tersimpan di galeri folder Movies/Meowkit, ada tombol Buka/Bagikan.
-            - Jujur soal batas: efek shader template (motion blur, wave warp, tile, dll) belum ikut dirender di versi ini — daftarnya ditampilkan di aplikasi sebelum export, jadi hasil bisa beda dari preview di bagian efeknya.
+            - Export template jadi MP4 langsung di HP (render native subset Alight Motion, mode sederhana CapCut, musik ikut, hasil di galeri Movies/Meowkit).
+            - Jujur soal batas: efek shader template belum ikut dirender, daftarnya ditampilkan di aplikasi sebelum export.
 
-            Install: unduh `meowkit-v0.2.0.apk`, buka file-nya, izinkan install dari sumber tidak dikenal bila diminta Android.
-            APK ditandatangani debug key (sama seperti v0.1.0, bisa langsung update tanpa uninstall).
-          files: dist/meowkit-v0.2.0.apk
+            **Penting buat pengguna v0.2.0:** versi itu ditandatangani debug key, v0.2.1 memakai release key, jadi Android tidak bisa menimpanya langsung. Uninstall dulu Meowkit v0.2.0, baru install v0.2.1. Update berikutnya bisa langsung timpa selama key-nya sama.
+
+            Install: unduh `meowkit-v0.2.1.apk`, buka file-nya, izinkan install dari sumber tidak dikenal bila diminta Android.
+          files: dist/meowkit-v0.2.1.apk
