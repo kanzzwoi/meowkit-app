@@ -35,6 +35,42 @@ class RenderPlanTest {
     }
 
     @Test
+    fun affineConvertsBottomOriginEmbedToTopOrigin() {
+        // Embed teks template 295: diag [0.889397, 1.562345],
+        // translasi [0.008433, -0.317814] (GL bottom-origin).
+        // Hasil top-origin: y = 1.562345*v + (1+0.317814-1.562345),
+        // jadi sudut atas embed (v=0) di y=-0.2445 (di atas layar,
+        // scene 9:16 di root 1:1) dan v=0.915 (held bawah) ~1.185.
+        val m = FloatArray(16)
+        m[0] = 0.889397f; m[3] = 0.008433f
+        m[5] = 1.562345f; m[7] = -0.317814f
+        val affine = Affine.fromMatrix16(m)
+        assertEquals(0.008433f, affine.mapX(0f, 0f), 0.001f)
+        assertEquals(-0.2445f, affine.mapY(0f, 0f), 0.001f)
+        assertEquals(1.3178f, affine.mapY(0f, 1f), 0.001f)
+        // Pusat layer tetap di centerNorm terbalik-y yang benar.
+        assertEquals(0.4531f, affine.mapX(0.5f, 0.5f), 0.001f)
+        assertEquals(0.5367f, affine.mapY(0.5f, 0.5f), 0.001f)
+    }
+
+    @Test
+    fun partAnimReadsMbTrackPerPiece() {
+        // parts.mb stride-4 [rotasi, offsetY, alpha, 0] baked/frame.
+        val tracks = floatArrayOf(
+            -15f, 1.0f, 0f, 0f,
+            -7f, 0.5f, 0.5f, 0f,
+            0f, 0f, 1f, 0f
+        )
+        val mb = ParamValue("vec4", 4, null, TrackRef(0, 4))
+        assertEquals(0f, partAnimAt(mb, 0, tracks).alpha, 0.001f)
+        assertEquals(0.5f, partAnimAt(mb, 1, tracks).alpha, 0.001f)
+        assertEquals(-7f, partAnimAt(mb, 1, tracks).rotationDeg, 0.001f)
+        assertEquals(1f, partAnimAt(mb, 99, tracks).alpha, 0.001f)
+        // Tanpa mb: statis penuh seperti perilaku lama.
+        assertEquals(1f, partAnimAt(null, 0, null).alpha, 0.001f)
+    }
+
+    @Test
     fun trackRefIndexClampsToBuffer() {
         val ref = TrackRef(offset = 100, stride = 16)
         assertEquals(100, ref.indexAt(0, 1000))
