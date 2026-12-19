@@ -17,10 +17,10 @@ import java.util.zip.GZIPInputStream
 /**
  * Rencana render satu template, hasil membaca GET /api/t/{id}/job.
  *
- * Dua mode jujur:
- * - [AmPlan]: subset layer Alight Motion dirender native (timing, urutan,
- *   opacity, transform matriks, fill media/warna/gradien). Efek shader dan
- *   fitur lain yang belum didukung didaftar di [RenderPlan.unsupported].
+ * - [AmPlan]: scene Alight Motion dirender native termasuk efek shader
+ *   aslinya (.frag diunduh runtime dari server, tidak ditanam di APK),
+ *   grup bersarang (embed), dan teks yang digambar ulang. Fitur yang
+ *   benar-benar belum bisa dirender didaftar di [RenderPlan.unsupported].
  * - [SimplePlan]: foto tampil full-frame mengikuti timing slot (CapCut,
  *   atau fallback bila data layer tidak bisa dibaca).
  */
@@ -34,6 +34,7 @@ sealed interface RenderPlan {
     val modeLabel: String
     val modeDescription: String
     val unsupported: List<String>
+    val supportedEffects: List<String>
 }
 
 class AmPlan(
@@ -44,18 +45,19 @@ class AmPlan(
     override val audioUrl: String?,
     override val audioStartS: Double,
     override val unsupported: List<String>,
+    override val supportedEffects: List<String>,
     val fps: Int,
     val frames: Int,
     val bgColor: Int,
-    val layers: List<AmLayer>,
+    val root: AmScene,
     val tracksFile: String?,
+    val shaderFiles: Map<String, String>,
     val slotStartsUs: List<Long>
 ) : RenderPlan {
-    override val modeLabel: String = "Mode layer template"
+    override val modeLabel: String = "Mode layer + efek template"
     override val modeDescription: String =
-        "Foto kamu mengikuti gerakan, timing, dan susunan layer template " +
-            "aslinya. Efek shader di bawah belum ikut dirender, jadi hasil " +
-            "bisa beda dari preview di bagian efeknya."
+        "Foto kamu mengikuti gerakan, timing, susunan layer, dan efek " +
+            "template aslinya. Preview dan export memakai jalur render yang sama."
 }
 
 class SimplePlan(
@@ -69,6 +71,7 @@ class SimplePlan(
     val slotStartsUs: List<Long>,
     val reason: String
 ) : RenderPlan {
+    override val supportedEffects: List<String> = emptyList()
     override val modeLabel: String = "Mode sederhana"
     override val modeDescription: String =
         "Mode sederhana: efek template belum ikut, foto tampil full-frame " +
@@ -77,17 +80,70 @@ class SimplePlan(
 }
 
 enum class FillKind { MEDIA_SLOT, MEDIA_ASSET, COLOR, GRADIENT, NONE }
+enum class LayerKind { SHAPE, EMBED, TEXT }
+
+/** Satu scene (root atau isi grup/embed). */
+class AmScene(
+    val width: Int,
+    val height: Int,
+    val bgColor: Int,
+    val overdraw: ParamValue?,
+    val layers: List<AmLayer>
+) {
+    fun overdrawAt(frame: Int, tracks: FloatArray?): Float =
+        (overdraw?.scalarAt(frame, tracks) ?: 0f).coerceIn(0f, 0.5f)
+}
+
+/** Satu pass shader dalam grup efek. */
+class EffectPass(
+    val src: String,
+    val target: String,
+    val blend: String,
+    val textures: List<EffectTexture>,
+    val subEffect: AmEffect?
+)
+
+class EffectTexture(val id: String, val srcType: String, val downsample: Int)
+
+class EffectGroup(
+    val shaderKey: String,
+    val on: ParamValue?,
+    val iters: ParamValue?,
+    val passes: List<EffectPass>
+) {
+    fun isOn(relFrame: Int, tracks: FloatArray?): Boolean =
+        on?.boolAt(relFrame, tracks) ?: true
+
+    fun iterCount(relFrame: Int, tracks: FloatArray?): Int =
+        (iters?.scalarAt(relFrame, tracks)?.toInt() ?: 1).coerceIn(1, 8)
+}
+
+class AmEffect(
+    val id: String,
+    val groups: List<EffectGroup>,
+    val params: Map<String, ParamValue>
+)
+
+class TextSpec(
+    val text: String,
+    val align: String,
+    val fontName: String,
+    val fillColor: Int,
+    val strokeColor: Int,
+    val box: FloatArray // x, y, w, h dalam koordinat normal layer
+)
 
 class AmLayer(
     val index: Int,
+    val kind: LayerKind,
     val start: Int,
     val stop: Int,
     val orderKey: LayerOrderKey,
     val blending: String,
-    val opacityConst: Float,
-    val opacityTrack: TrackRef?,
-    val matrixConst: Affine?,
-    val matrixTrack: TrackRef?,
+    val blendShaderKey: String?,
+    val opacity: ParamValue?,
+    val prelude: Map<String, ParamValue>,
+    val effects: List<AmEffect>,
     val shape: String,
     val radius: Float,
     val layerWidth: Float,
@@ -100,29 +156,31 @@ class AmLayer(
     val fillColor: Int,
     val gradient: GradientSpec?,
     val strokeColor: Int,
-    val strokeSize: Float
+    val strokeSize: Float,
+    val embedScene: AmScene?,
+    val textSpec: TextSpec?
 ) {
     fun matrixAt(relFrame: Int, tracks: FloatArray?): Affine {
-        matrixConst?.let { return it }
-        val ref = matrixTrack ?: return Affine.IDENTITY
-        if (tracks == null || tracks.isEmpty()) return Affine.IDENTITY
-        val base = ref.indexAt(relFrame, tracks.size)
-        val m = FloatArray(16)
-        for (i in 0 until 16) {
-            m[i] = if (base + i < tracks.size) tracks[base + i] else 0f
-        }
-        return Affine.fromMatrix16(m)
+        val m = prelude["acLayerToScreen"] ?: return Affine.IDENTITY
+        return Affine.fromMatrix16(m.at(relFrame, tracks))
     }
 
-    fun opacityAt(relFrame: Int, tracks: FloatArray?): Float {
-        val ref = opacityTrack ?: return opacityConst
-        if (tracks == null || tracks.isEmpty()) return opacityConst
-        val idx = ref.indexAt(relFrame, tracks.size)
-        return if (idx < tracks.size) tracks[idx].coerceIn(0f, 1f) else opacityConst
-    }
+    fun opacityAt(relFrame: Int, tracks: FloatArray?): Float =
+        (opacity?.scalarAt(relFrame, tracks) ?: 1f).coerceIn(0f, 1f)
+
+    val needsTracks: Boolean
+        get() = opacity?.needsTracks == true ||
+            prelude.values.any { it.needsTracks } ||
+            effects.any { e ->
+                e.params.values.any { it.needsTracks } ||
+                    e.groups.any { it.on?.needsTracks == true || it.iters?.needsTracks == true }
+            } ||
+            (embedScene?.layers?.any { it.needsTracks } == true) ||
+            embedScene?.overdraw?.needsTracks == true
 }
 
 class GradientSpec(
+    val type: String,
     val startX: Float, val startY: Float,
     val endX: Float, val endY: Float,
     val startColor: Int, val endColor: Int
@@ -187,7 +245,6 @@ object TemplateJob {
         val width = meta?.optInt("width", 0)?.takeIf { it > 0 } ?: item.width.takeIf { it > 0 } ?: 720
         val height = meta?.optInt("height", 0)?.takeIf { it > 0 } ?: item.height.takeIf { it > 0 } ?: 1280
 
-        // Musik CapCut: material audio pertama, diunduh lewat /media/{id}.
         var audioUrl: String? = null
         val audios = draft?.optJSONObject("materials")?.optJSONArray("audios")
         if (audios != null && audios.length() > 0) {
@@ -212,6 +269,17 @@ object TemplateJob {
         )
     }
 
+    private class ParseCtx(
+        val slotAmKeys: List<String>,
+        val textsById: Map<String, JSONObject>,
+        val shaderFiles: Map<String, String>
+    ) {
+        val supportedEffects = linkedSetOf<String>()
+        val unsupportedEffects = linkedSetOf<String>()
+        val features = linkedSetOf<String>()
+        var slotLayerFound = false
+    }
+
     private fun parseAm(
         item: TemplateItem,
         root: JSONObject,
@@ -228,7 +296,6 @@ object TemplateJob {
         else if (item.durationS > 0) item.durationS else 10.0
         val bgColor = colorFromArray(scene.optJSONArray("bg")) ?: Color.BLACK
 
-        // Musik: track audio pertama. Track tambahan dicatat belum didukung.
         var audioUrl: String? = null
         var audioStartS = 0.0
         var extraAudio = false
@@ -243,26 +310,43 @@ object TemplateJob {
             extraAudio = audioArr.length() > 1
         }
 
-        val effectIds = linkedSetOf<String>()
-        val features = linkedSetOf<String>()
-        if (extraAudio) features += "track musik tambahan"
-        if (audioUrl == null) features += "musik template (tidak ditemukan)"
-        val texts = root.optJSONArray("texts")
-        if (texts != null && texts.length() > 0) features += "teks template"
-
-        val layers = mutableListOf<AmLayer>()
-        val layerArr = scene.optJSONObject("root")?.optJSONArray("layers")
-        if (layerArr != null) {
-            for (i in 0 until layerArr.length()) {
-                val l = layerArr.optJSONObject(i) ?: continue
-                parseLayer(i, l, slotAmKeys, effectIds, features)?.let { layers += it }
+        val shaderFiles = mutableMapOf<String, String>()
+        val shadersObj = scene.optJSONObject("shaders")
+        if (shadersObj != null) {
+            val keys = shadersObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = shadersObj.optString(k, "")
+                if (v.isNotBlank()) shaderFiles[k] = v
             }
         }
-        val unsupported = mutableListOf<String>()
-        unsupported += effectIds.map { "efek ${prettyEffectName(it)}" }
-        unsupported += features
 
-        if (layers.none { it.fill == FillKind.MEDIA_SLOT }) {
+        val textsById = mutableMapOf<String, JSONObject>()
+        val texts = root.optJSONArray("texts")
+        if (texts != null) {
+            for (i in 0 until texts.length()) {
+                val t = texts.optJSONObject(i) ?: continue
+                val id = t.optString("id", "")
+                if (id.isNotBlank()) textsById[id] = t
+            }
+        }
+
+        val ctx = ParseCtx(slotAmKeys, textsById, shaderFiles)
+        if (extraAudio) ctx.features += "track musik tambahan"
+        if (audioUrl == null) ctx.features += "musik template (tidak ditemukan)"
+
+        val rootObj = scene.optJSONObject("root")
+        val rootScene = if (rootObj != null) {
+            parseScene(rootObj, ctx, depth = 0)
+        } else {
+            AmScene(width, height, bgColor, null, emptyList())
+        }
+
+        val unsupported = mutableListOf<String>()
+        unsupported += ctx.unsupportedEffects.map { "efek ${prettyEffectName(it)}" }
+        unsupported += ctx.features
+
+        if (!ctx.slotLayerFound) {
             return SimplePlan(
                 durationS = durationS, width = width, height = height,
                 slotCount = slotCount, audioUrl = audioUrl, audioStartS = audioStartS,
@@ -273,69 +357,216 @@ object TemplateJob {
         return AmPlan(
             durationS = durationS, width = width, height = height,
             slotCount = slotCount, audioUrl = audioUrl, audioStartS = audioStartS,
-            unsupported = unsupported, fps = fps,
+            unsupported = unsupported,
+            supportedEffects = ctx.supportedEffects.map { prettyEffectName(it) }.distinct(),
+            fps = fps,
             frames = if (frames > 0) frames else (durationS * fps).toInt(),
-            bgColor = bgColor, layers = layers,
+            bgColor = bgColor, root = rootScene,
             tracksFile = scene.optString("tracks", "").ifBlank { null },
+            shaderFiles = shaderFiles,
             slotStartsUs = slotStarts
         )
+    }
+
+    private fun parseScene(obj: JSONObject, ctx: ParseCtx, depth: Int): AmScene {
+        val layers = mutableListOf<AmLayer>()
+        val arr = obj.optJSONArray("layers")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val l = arr.optJSONObject(i) ?: continue
+                parseLayer(i, l, ctx, depth)?.let { layers += it }
+            }
+        }
+        return AmScene(
+            width = obj.optInt("width", 720).coerceAtLeast(2),
+            height = obj.optInt("height", 1280).coerceAtLeast(2),
+            bgColor = colorFromArray(obj.optJSONArray("bg")) ?: Color.TRANSPARENT,
+            overdraw = parseParamValue("float", obj.opt("overdraw")),
+            layers = layers
+        )
+    }
+
+    private fun parseEffects(l: JSONObject, ctx: ParseCtx): List<AmEffect> {
+        val out = mutableListOf<AmEffect>()
+        val arr = l.optJSONArray("effects") ?: return out
+        for (i in 0 until arr.length()) {
+            val e = arr.optJSONObject(i) ?: continue
+            parseEffect(e, ctx)?.let { out += it }
+        }
+        return out
+    }
+
+    private fun parseEffect(e: JSONObject, ctx: ParseCtx): AmEffect? {
+        val id = e.optString("id", "")
+        if (id.isBlank()) return null
+        val groups = mutableListOf<EffectGroup>()
+        val gArr = e.optJSONArray("groups")
+        if (gArr != null) {
+            for (i in 0 until gArr.length()) {
+                val g = gArr.optJSONObject(i) ?: continue
+                val shaderKey = g.optString("shader", "")
+                val passes = mutableListOf<EffectPass>()
+                val pArr = g.optJSONArray("passes")
+                if (pArr != null) {
+                    for (j in 0 until pArr.length()) {
+                        val p = pArr.optJSONObject(j) ?: continue
+                        val textures = mutableListOf<EffectTexture>()
+                        val tArr = p.optJSONArray("textures")
+                        if (tArr != null) {
+                            for (k in 0 until tArr.length()) {
+                                val t = tArr.optJSONObject(k) ?: continue
+                                textures += EffectTexture(
+                                    id = t.optString("id", "inputImg"),
+                                    srcType = t.optString("srcType", "content"),
+                                    downsample = t.optInt("downsample", 1).coerceAtLeast(1)
+                                )
+                            }
+                        }
+                        val sub = p.optJSONObject("subEffect")?.let { parseEffect(it, ctx) }
+                        passes += EffectPass(
+                            src = p.optString("src", "-"),
+                            target = p.optString("target", "-"),
+                            blend = p.optString("blend", ""),
+                            textures = textures,
+                            subEffect = sub
+                        )
+                    }
+                }
+                groups += EffectGroup(
+                    shaderKey = shaderKey,
+                    on = parseParamValue("bool", g.opt("on")),
+                    iters = parseParamValue("int", g.opt("iters")),
+                    passes = passes
+                )
+            }
+        }
+        val params = mutableMapOf<String, ParamValue>()
+        val pObj = e.optJSONObject("params")
+        if (pObj != null) {
+            val keys = pObj.keys()
+            while (keys.hasNext()) {
+                val name = keys.next()
+                val p = pObj.optJSONObject(name) ?: continue
+                val type = p.optString("type", "float")
+                parseParamValue(type, p.opt("value"))?.let { params[name] = it }
+            }
+        }
+        val runnable = groups.isNotEmpty() && groups.all {
+            it.shaderKey.isNotBlank() && ctx.shaderFiles.containsKey(it.shaderKey)
+        }
+        if (runnable) ctx.supportedEffects += id else ctx.unsupportedEffects += id
+        return AmEffect(id, groups, params)
     }
 
     private fun parseLayer(
         index: Int,
         l: JSONObject,
-        slotAmKeys: List<String>,
-        effectIds: MutableSet<String>,
-        features: MutableSet<String>
+        ctx: ParseCtx,
+        depth: Int
     ): AmLayer? {
-        val effects = l.optJSONArray("effects")
-        if (effects != null) {
-            for (i in 0 until effects.length()) {
-                val id = effects.optJSONObject(i)?.optString("id", "") ?: ""
-                if (id.isNotBlank()) effectIds += id
-            }
-        }
-        val kind = l.optString("kind", "shape")
-        if (kind != "shape") {
-            features += when (kind) {
-                "text" -> "teks template"
-                "embed" -> "grup/overlay bersarang"
-                else -> "layer jenis $kind"
-            }
-            return null
+        val kindName = l.optString("kind", "shape")
+        val effects = parseEffects(l, ctx)
+        val blending = l.optString("blending", "normal")
+        val blendShaderKey = if (l.isNull("blendShader")) null
+        else l.optString("blendShader", "").ifBlank { null }
+        if (blending !in KNOWN_BLENDS && blendShaderKey == null) {
+            ctx.features += "mode blend $blending"
         }
         if (!l.isNull("copies") && l.optJSONObject("copies") != null) {
-            features += "penggandaan layer (copies)"
+            ctx.features += "penggandaan layer (copies)"
         }
-        val blending = l.optString("blending", "normal")
-        if (blending !in KNOWN_BLENDS) features += "mode blend $blending"
+        val prelude = parsePrelude(l.optJSONObject("prelude"))
+        val layerSize = prelude["acLayerSize"]?.constValues
+        val layerWidth = layerSize?.getOrNull(0) ?: 0f
+        val opacity = parseParamValue("float", l.opt("opacity"))
+        val content = l.optJSONObject("content")
 
-        val content = l.optJSONObject("content") ?: return null
+        fun base(
+            kind: LayerKind,
+            shape: String = ".rect",
+            radius: Float = 0f,
+            fill: FillKind = FillKind.NONE,
+            slotIndex: Int = -1,
+            assetFile: String? = null,
+            mediaWidth: Int = 0,
+            mediaHeight: Int = 0,
+            mediaFill: String = "fill",
+            fillColor: Int = Color.TRANSPARENT,
+            gradient: GradientSpec? = null,
+            strokeColor: Int = Color.TRANSPARENT,
+            strokeSize: Float = 0f,
+            embedScene: AmScene? = null,
+            textSpec: TextSpec? = null
+        ) = AmLayer(
+            index = index, kind = kind,
+            start = l.optInt("start", 0), stop = l.optInt("stop", 0),
+            orderKey = LayerOrderKey(
+                pinnedLast = l.optBoolean("pinnedLast", false),
+                z = l.optInt("z", 0),
+                index = index
+            ),
+            blending = blending, blendShaderKey = blendShaderKey,
+            opacity = opacity, prelude = prelude, effects = effects,
+            shape = shape, radius = radius, layerWidth = layerWidth,
+            fill = fill, slotIndex = slotIndex, assetFile = assetFile,
+            mediaWidth = mediaWidth, mediaHeight = mediaHeight,
+            mediaFill = mediaFill, fillColor = fillColor, gradient = gradient,
+            strokeColor = strokeColor, strokeSize = strokeSize,
+            embedScene = embedScene, textSpec = textSpec
+        )
+
+        when (kindName) {
+            "embed" -> {
+                val sceneObj = content?.optJSONObject("scene")
+                if (sceneObj == null || depth >= 6) {
+                    ctx.features += "grup/overlay bersarang"
+                    return null
+                }
+                return base(
+                    kind = LayerKind.EMBED,
+                    embedScene = parseScene(sceneObj, ctx, depth + 1)
+                )
+            }
+            "text" -> {
+                val entry = ctx.textsById[l.optString("id", "")]
+                val text = entry?.optString("text", "") ?: ""
+                if (text.isBlank() || content == null) {
+                    ctx.features += "teks template"
+                    return null
+                }
+                ctx.features += "font teks template digambar ulang dengan font pendekatan"
+                val boxArr = content.optJSONArray("box")
+                    ?: content.optJSONArray("rect")
+                val box = FloatArray(4) { i ->
+                    boxArr?.optDouble(i, if (i < 2) 0.0 else 1.0)?.toFloat()
+                        ?: if (i < 2) 0f else 1f
+                }
+                return base(
+                    kind = LayerKind.TEXT,
+                    textSpec = TextSpec(
+                        text = text,
+                        align = entry?.optString("align", "center") ?: "center",
+                        fontName = entry?.optString("font_name", "") ?: "",
+                        fillColor = colorFromArray(content.optJSONArray("fillColor"))
+                            ?: Color.WHITE,
+                        strokeColor = colorFromArray(content.optJSONArray("strokeColor"))
+                            ?: Color.TRANSPARENT,
+                        box = box
+                    )
+                )
+            }
+            "shape" -> Unit
+            else -> {
+                ctx.features += "layer jenis $kindName"
+                return null
+            }
+        }
+
+        if (content == null) return null
         val shape = content.optString("shape", ".rect")
         if (shape !in KNOWN_SHAPES) {
-            features += "bentuk khusus ($shape)"
+            ctx.features += "bentuk khusus ($shape)"
             return null
-        }
-        val prelude = l.optJSONObject("prelude")
-        val layerSize = prelude?.optJSONArray("acLayerSize")
-        val layerWidth = layerSize?.optDouble(0, 0.0)?.toFloat() ?: 0f
-
-        var matrixConst: Affine? = null
-        var matrixTrack: TrackRef? = null
-        when (val m = prelude?.opt("acLayerToScreen")) {
-            is JSONObject -> matrixTrack = trackRef(m)
-            is JSONArray -> {
-                val arr = FloatArray(m.length()) { m.optDouble(it, 0.0).toFloat() }
-                matrixConst = Affine.fromMatrix16(arr)
-            }
-            else -> matrixConst = Affine.IDENTITY
-        }
-
-        var opacityConst = 1f
-        var opacityTrack: TrackRef? = null
-        when (val o = l.opt("opacity")) {
-            is JSONObject -> opacityTrack = trackRef(o)
-            is Number -> opacityConst = o.toFloat().coerceIn(0f, 1f)
         }
 
         val fillName = content.optString("fill", "none")
@@ -357,31 +588,30 @@ object TemplateJob {
                 val slotKey = media.optString("slotKey", "")
                 val file = media.optString("file", "")
                 if (slotKey.isNotBlank()) {
-                    slotIndex = slotAmKeys.indexOf(slotKey)
+                    slotIndex = ctx.slotAmKeys.indexOf(slotKey)
                     if (slotIndex < 0) slotIndex = parseSlotNumber(slotKey)
                     if (slotIndex < 0) return null
                     fill = FillKind.MEDIA_SLOT
+                    ctx.slotLayerFound = true
                 } else if (media.optString("kind", "image") == "image" && file.isNotBlank()) {
                     assetFile = file
                     fill = FillKind.MEDIA_ASSET
                 } else {
-                    features += "video bawaan template"
+                    ctx.features += "video bawaan template"
                     return null
                 }
             }
             "color" -> {
                 fill = FillKind.COLOR
-                fillColor = colorFromArray(content.optJSONArray("fillColor")) ?: Color.TRANSPARENT
+                fillColor = colorFromArray(content.optJSONArray("fillColor"))
+                    ?: Color.TRANSPARENT
             }
             "gradient" -> {
-                val g = content.optJSONObject("gradient")
-                if (g == null || g.optString("type", "linear") != "linear") {
-                    features += "gradien non-linear"
-                    return null
-                }
+                val g = content.optJSONObject("gradient") ?: return null
                 val start = g.optJSONArray("start")
                 val end = g.optJSONArray("end")
                 gradient = GradientSpec(
+                    type = g.optString("type", "linear"),
                     startX = start?.optDouble(0, 0.0)?.toFloat() ?: 0f,
                     startY = start?.optDouble(1, 0.0)?.toFloat() ?: 0f,
                     endX = end?.optDouble(0, 1.0)?.toFloat() ?: 1f,
@@ -393,7 +623,7 @@ object TemplateJob {
             }
             "none" -> fill = FillKind.NONE
             else -> {
-                features += "fill $fillName"
+                ctx.features += "fill $fillName"
                 return null
             }
         }
@@ -407,38 +637,64 @@ object TemplateJob {
         }
         if (fill == FillKind.NONE && strokeSize <= 0f) return null
 
-        return AmLayer(
-            index = index,
-            start = l.optInt("start", 0),
-            stop = l.optInt("stop", 0),
-            orderKey = LayerOrderKey(
-                pinnedLast = l.optBoolean("pinnedLast", false),
-                z = l.optInt("z", 0),
-                index = index
-            ),
-            blending = blending,
-            opacityConst = opacityConst,
-            opacityTrack = opacityTrack,
-            matrixConst = matrixConst,
-            matrixTrack = matrixTrack,
+        return base(
+            kind = LayerKind.SHAPE,
             shape = shape,
             radius = content.optDouble("radius", 0.0).toFloat(),
-            layerWidth = layerWidth,
-            fill = fill,
-            slotIndex = slotIndex,
-            assetFile = assetFile,
-            mediaWidth = mediaWidth,
-            mediaHeight = mediaHeight,
-            mediaFill = mediaFill,
-            fillColor = fillColor,
-            gradient = gradient,
-            strokeColor = strokeColor,
-            strokeSize = strokeSize
+            fill = fill, slotIndex = slotIndex, assetFile = assetFile,
+            mediaWidth = mediaWidth, mediaHeight = mediaHeight,
+            mediaFill = mediaFill, fillColor = fillColor, gradient = gradient,
+            strokeColor = strokeColor, strokeSize = strokeSize
         )
     }
 
-    private fun trackRef(o: JSONObject): TrackRef =
-        TrackRef(o.optInt("t", 0), o.optInt("s", 1).coerceAtLeast(1))
+    private fun parsePrelude(obj: JSONObject?): Map<String, ParamValue> {
+        if (obj == null) return emptyMap()
+        val out = mutableMapOf<String, ParamValue>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val name = keys.next()
+            val type = PRELUDE_TYPES[name] ?: continue
+            parseParamValue(type, obj.opt(name))?.let { out[name] = it }
+        }
+        return out
+    }
+
+    /**
+     * Nilai JSON -> ParamValue: angka/bool/array = konstan,
+     * objek {t, s} = referensi track per frame.
+     */
+    fun parseParamValue(type: String, raw: Any?): ParamValue? {
+        val components = paramComponents(type)
+        return when (raw) {
+            null, JSONObject.NULL -> null
+            is JSONObject -> {
+                if (!raw.has("t")) return null
+                val stride = raw.optInt("s", components).coerceAtLeast(1)
+                ParamValue(
+                    type = type,
+                    components = minOf(components, stride).coerceAtLeast(1),
+                    constValues = null,
+                    track = TrackRef(raw.optInt("t", 0), stride)
+                )
+            }
+            is JSONArray -> {
+                val values = FloatArray(components) { i ->
+                    raw.optDouble(i, 0.0).toFloat()
+                }
+                ParamValue(type, components, values, null)
+            }
+            is Boolean -> ParamValue(
+                type, components,
+                floatArrayOf(if (raw) 1f else 0f), null
+            )
+            is Number -> ParamValue(
+                type, components,
+                FloatArray(components) { if (it == 0) raw.toFloat() else 0f }, null
+            )
+            else -> null
+        }
+    }
 
     private fun parseSlotNumber(slotKey: String): Int {
         val match = Regex("slot-(\\d+)").find(slotKey) ?: return -1
@@ -455,6 +711,19 @@ object TemplateJob {
 
     fun amAssetUrl(templateId: String, file: String): String =
         "${TemplateItem.BASE}/api/t/$templateId/am/${Uri.encode(file, "/")}"
+
+    /** Kumpulkan semua file aset gambar yang dipakai layer (termasuk embed). */
+    fun collectAssetFiles(scene: AmScene): List<String> {
+        val out = linkedSetOf<String>()
+        fun walk(s: AmScene) {
+            for (layer in s.layers) {
+                layer.assetFile?.let { out += it }
+                layer.embedScene?.let { walk(it) }
+            }
+        }
+        walk(scene)
+        return out.toList()
+    }
 
     /** Unduh tracks.bin.gz dan decode Float32 little-endian. */
     suspend fun downloadTracks(templateId: String, tracksFile: String): FloatArray =
@@ -477,14 +746,30 @@ object TemplateJob {
         httpGetBytes(url)
     }
 
+    /** Unduh semua file .frag efek (runtime, tidak ditanam di APK). */
+    suspend fun downloadShaders(
+        templateId: String,
+        shaderFiles: Map<String, String>
+    ): Map<String, String> = withContext(Dispatchers.IO) {
+        val out = mutableMapOf<String, String>()
+        for ((key, file) in shaderFiles) {
+            try {
+                out[key] = httpGetText(amAssetUrl(templateId, file))
+            } catch (e: Exception) {
+                // Shader yang gagal diunduh: efeknya dilewati aman saat render
+                // dan dicatat sebagai catatan sesi, bukan crash.
+            }
+        }
+        out
+    }
+
     private fun httpGetText(url: String): String = String(httpGetBytes(url), Charsets.UTF_8)
 
     private fun httpGetBytes(url: String): ByteArray {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 15_000
             readTimeout = 60_000
-            setRequestProperty("User-Agent", "MeowkitApp/0.2.2 (Android)")
-            // Minta tanpa kompresi transport; file .gz tetap .gz apa adanya.
+            setRequestProperty("User-Agent", "MeowkitApp/0.3.0 (Android)")
             setRequestProperty("Accept-Encoding", "identity")
         }
         try {
@@ -507,6 +792,31 @@ object TemplateJob {
         }
     }
 
-    private val KNOWN_BLENDS = setOf("normal", "screen", "multiply", "overlay", "linear-dodge")
+    private val KNOWN_BLENDS = setOf(
+        "normal", "screen", "multiply", "overlay", "linear-dodge",
+        "mask", "exclude", "exclusion", "subtract", "darken", "lighten",
+        "diff", "soft-overlay", "soft-light", "luminance", "color",
+        "lighter-color", "add"
+    )
     private val KNOWN_SHAPES = setOf(".rect", ".roundrect", ".circle")
+
+    private val PRELUDE_TYPES = mapOf(
+        "acScreenSize" to "vec2",
+        "acProjectSize" to "vec2",
+        "acPreviewSize" to "vec2",
+        "acLayerScale" to "vec2",
+        "acLayerCenter" to "vec2",
+        "acLayerCenterNorm" to "vec2",
+        "acLayerPivot" to "vec2",
+        "acLayerSize" to "vec2",
+        "acLayerSizeNorm" to "vec2",
+        "acVelocity" to "vec2",
+        "acAngularVelocity" to "float",
+        "acScaleVelocity" to "float",
+        "acTime" to "float",
+        "acStartTime" to "float",
+        "acEndTime" to "float",
+        "acScreenToLayer" to "mat4",
+        "acLayerToScreen" to "mat4"
+    )
 }
