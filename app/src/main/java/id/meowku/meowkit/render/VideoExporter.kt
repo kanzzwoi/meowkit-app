@@ -5,15 +5,10 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
-import android.graphics.LinearGradient
 import android.graphics.Matrix
 import android.graphics.Paint
-import android.graphics.Path
-import android.graphics.PorterDuff
-import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import android.graphics.RectF
-import android.graphics.Shader
 import android.media.ExifInterface
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
@@ -46,8 +41,9 @@ data class ExportResult(
 
 /**
  * Export MP4 nyata di HP:
- * 1. Frame digambar Canvas 2D (layer AM subset / mode sederhana) ke Bitmap,
- *    lalu diunggah ke input surface MediaCodec AVC (hardware) via [GlQuad]
+ * 1. Frame dirender sesi render yang sama dengan preview editor
+ *    (layer + efek AM via OpenGL / mode sederhana Canvas), lalu digambar
+ *    ke input surface MediaCodec AVC (hardware)
  *    dengan presentation time persis, 30 fps, maks setara 720x1280.
  * 2. Musik template diunduh lalu di-mux: AAC disalin apa adanya, format
  *    lain (mis. MP3) di-transcode ke AAC. Gagal audio tidak menggagalkan
@@ -60,69 +56,22 @@ object VideoExporter {
 
     suspend fun export(
         context: Context,
-        item: TemplateItem,
-        plan: RenderPlan,
-        photos: List<Uri>,
+        session: RenderSession,
         onProgress: (percent: Int, stage: String) -> Unit
     ): ExportResult = withContext(Dispatchers.Default) {
-        val notes = mutableListOf<String>()
+        val item = session.item
+        val plan = session.plan
+        val notes = session.notes.toMutableList()
         val cacheDir = File(context.cacheDir, "export").apply { mkdirs() }
         val stamp = System.currentTimeMillis()
         val videoTemp = File(cacheDir, "video-$stamp.mp4")
         val audioTemp = File(cacheDir, "audio-$stamp.bin")
         val finalTemp = File(cacheDir, "final-$stamp.mp4")
-        var photoBitmaps: List<Bitmap> = emptyList()
-        var drawer: FrameDrawer? = null
         try {
-            onProgress(2, "Menyiapkan foto…")
-            photoBitmaps = photos.map { decodePhoto(context, it) }
-            if (photoBitmaps.isEmpty()) {
-                throw IllegalStateException("Belum ada foto yang dipilih.")
-            }
-
-            var effectivePlan = plan
-            var tracks: FloatArray? = null
-            val assetBitmaps = mutableMapOf<String, Bitmap>()
-            if (plan is AmPlan) {
-                onProgress(5, "Mengunduh data gerakan template…")
-                try {
-                    val needsTracks = plan.layers.any {
-                        it.matrixTrack != null || it.opacityTrack != null
-                    }
-                    if (needsTracks && plan.tracksFile != null) {
-                        tracks = TemplateJob.downloadTracks(item.id, plan.tracksFile)
-                    }
-                    val assetFiles = plan.layers.mapNotNull { it.assetFile }.distinct()
-                    for (file in assetFiles) {
-                        try {
-                            val bytes = TemplateJob.downloadBytes(
-                                TemplateJob.amAssetUrl(item.id, file)
-                            )
-                            decodeBytes(bytes)?.let { assetBitmaps[file] = it }
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            notes += "Satu gambar bawaan template gagal diunduh dan dilewati."
-                        }
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    notes += "Data gerakan template gagal diunduh, dipakai mode sederhana."
-                    effectivePlan = SimplePlan(
-                        durationS = plan.durationS, width = plan.width, height = plan.height,
-                        slotCount = plan.slotCount, audioUrl = plan.audioUrl,
-                        audioStartS = plan.audioStartS, unsupported = plan.unsupported,
-                        slotStartsUs = plan.slotStartsUs,
-                        reason = "Data gerakan template gagal diunduh."
-                    )
-                }
-            }
-
             var audioFile: File? = null
-            val audioUrl = effectivePlan.audioUrl
+            val audioUrl = plan.audioUrl
             if (audioUrl != null) {
-                onProgress(8, "Mengunduh musik template…")
+                onProgress(5, "Mengunduh musik template…")
                 try {
                     val bytes = TemplateJob.downloadBytes(audioUrl)
                     audioTemp.writeBytes(bytes)
@@ -136,18 +85,22 @@ object VideoExporter {
                 notes += "Template ini tidak punya musik yang bisa diambil, video tanpa suara."
             }
 
-            val (outW, outH) = outputSize(effectivePlan.width, effectivePlan.height)
-            val durationUs = (effectivePlan.durationS * 1_000_000).toLong()
+            val (outW, outH) = outputSize(plan.width, plan.height)
+            val durationUs = (plan.durationS * 1_000_000).toLong()
                 .coerceIn(1_000_000L, 180_000_000L)
-            drawer = FrameDrawer(effectivePlan, photoBitmaps, tracks, assetBitmaps)
-            encodeVideo(drawer, outW, outH, durationUs, videoTemp) { percent ->
-                onProgress(10 + percent * 75 / 100, "Merender video… $percent%")
+            // Render frame berjalan di thread GL sesi yang sama dengan
+            // preview editor, jadi hasil export sama dengan preview.
+            withContext(session.dispatcher) {
+                encodeVideo(session, outW, outH, durationUs, videoTemp) { percent ->
+                    onProgress(8 + percent * 77 / 100, "Merender video… $percent%")
+                }
             }
+            notes += session.runtimeNotes()
 
             onProgress(88, "Menggabungkan musik…")
             val audioIncluded = muxFinal(
                 videoTemp, audioFile, finalTemp, durationUs,
-                (effectivePlan.audioStartS * 1_000_000).toLong()
+                (plan.audioStartS * 1_000_000).toLong()
             ) { notes += it }
             if (audioFile != null && !audioIncluded) {
                 notes += "Musik tidak bisa digabungkan di HP ini, video diexport tanpa suara."
@@ -159,8 +112,6 @@ object VideoExporter {
             onProgress(100, "Selesai")
             ExportResult(uri, displayName, audioIncluded, notes)
         } finally {
-            drawer?.release()
-            photoBitmaps.forEach { if (!it.isRecycled) it.recycle() }
             videoTemp.delete()
             audioTemp.delete()
             finalTemp.delete()
@@ -170,7 +121,7 @@ object VideoExporter {
     // ------------------------------------------------------------------ video
 
     private suspend fun encodeVideo(
-        drawer: FrameDrawer,
+        session: RenderSession,
         width: Int,
         height: Int,
         durationUs: Long,
@@ -187,14 +138,11 @@ object VideoExporter {
         format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
 
         val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        var gl: GlQuad? = null
         var muxer: MediaMuxer? = null
         try {
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             val surface = codec.createInputSurface()
             codec.start()
-            val glLocal = GlQuad(surface, width, height)
-            gl = glLocal
             val muxerLocal = MediaMuxer(
                 outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
             )
@@ -235,31 +183,24 @@ object VideoExporter {
                 }
             }
 
-            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(bitmap)
             val totalFrames = max(1, ceil(durationUs.toDouble() * FPS / 1_000_000.0).toInt())
             var lastPercent = -1
-            try {
-                for (frame in 0 until totalFrames) {
-                    currentCoroutineContext().ensureActive()
-                    val timeUs = frame.toLong() * 1_000_000L / FPS
-                    drawer.draw(canvas, width, height, timeUs)
-                    drain(false)
-                    glLocal.draw(bitmap, timeUs * 1000L)
-                    val percent = (frame + 1) * 100 / totalFrames
-                    if (percent != lastPercent) {
-                        lastPercent = percent
-                        onPercent(percent)
-                    }
+            for (frame in 0 until totalFrames) {
+                currentCoroutineContext().ensureActive()
+                val timeUs = frame.toLong() * 1_000_000L / FPS
+                drain(false)
+                session.renderFrameToSurface(timeUs, surface, width, height, timeUs * 1000L)
+                val percent = (frame + 1) * 100 / totalFrames
+                if (percent != lastPercent) {
+                    lastPercent = percent
+                    onPercent(percent)
                 }
-                codec.signalEndOfInputStream()
-                drain(true)
-            } finally {
-                bitmap.recycle()
             }
+            codec.signalEndOfInputStream()
+            drain(true)
             if (muxerStarted) muxerLocal.stop()
         } finally {
-            gl?.release()
+            session.releaseEncoderSurface()
             try {
                 codec.stop()
             } catch (e: Exception) {
@@ -677,7 +618,7 @@ object VideoExporter {
 
     // ------------------------------------------------------------------ bitmap
 
-    private fun decodePhoto(context: Context, uri: Uri): Bitmap {
+    fun decodePhoto(context: Context, uri: Uri): Bitmap {
         val resolver = context.contentResolver
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
@@ -718,7 +659,7 @@ object VideoExporter {
         return bitmap
     }
 
-    private fun decodeBytes(bytes: ByteArray): Bitmap? {
+    fun decodeBytes(bytes: ByteArray): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         if (bounds.outWidth <= 0) return null
@@ -741,189 +682,23 @@ object VideoExporter {
     }
 }
 
-/** Menggambar satu frame sesuai rencana render. */
-private class FrameDrawer(
-    private val plan: RenderPlan,
-    private val photos: List<Bitmap>,
-    private val tracks: FloatArray?,
-    private val assetBitmaps: Map<String, Bitmap>
+/**
+ * Menggambar satu frame mode sederhana (CapCut / fallback):
+ * foto full-frame mengikuti timing slot, crossfade + zoom pelan.
+ * Mode layer + efek Alight Motion digambar [GlEngine].
+ */
+class SimpleFrameDrawer(
+    private val plan: SimplePlan,
+    private val photos: List<Bitmap>
 ) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-    private val matrix = Matrix()
-    private val path = Path()
-    private val sortedLayers: List<AmLayer> =
-        (plan as? AmPlan)?.layers?.sortedBy { it.orderKey } ?: emptyList()
-    private val segments: List<SlotSegment> = if (plan is SimplePlan) {
-        buildSlotSegments(
-            plan.slotStartsUs,
-            (plan.durationS * 1_000_000).toLong(),
-            photos.size
-        )
-    } else {
-        emptyList()
-    }
-    private val croppedCache = mutableMapOf<String, Bitmap>()
-    private val gradientCache = mutableMapOf<Int, LinearGradient>()
+    private val segments: List<SlotSegment> = buildSlotSegments(
+        plan.slotStartsUs,
+        (plan.durationS * 1_000_000).toLong(),
+        photos.size
+    )
 
     fun draw(canvas: Canvas, width: Int, height: Int, timeUs: Long) {
-        when (val p = plan) {
-            is AmPlan -> drawAm(canvas, width, height, timeUs, p)
-            is SimplePlan -> drawSimple(canvas, width, height, timeUs)
-        }
-    }
-
-    private fun drawAm(canvas: Canvas, width: Int, height: Int, timeUs: Long, plan: AmPlan) {
-        canvas.drawColor(plan.bgColor)
-        val sceneFrame = sceneFrameAt(timeUs, plan.fps, plan.frames)
-        for (layer in sortedLayers) {
-            if (sceneFrame < layer.start || sceneFrame >= layer.stop) continue
-            val relFrame = sceneFrame - layer.start
-            val affine = layer.matrixAt(relFrame, tracks)
-            val alpha = (layer.opacityAt(relFrame, tracks) * 255).toInt().coerceIn(0, 255)
-            if (alpha <= 0) continue
-            paint.reset()
-            paint.flags = Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG
-            paint.alpha = alpha
-            paint.xfermode = when (layer.blending) {
-                "screen" -> PorterDuffXfermode(PorterDuff.Mode.SCREEN)
-                "multiply" -> PorterDuffXfermode(PorterDuff.Mode.MULTIPLY)
-                "overlay" -> PorterDuffXfermode(PorterDuff.Mode.OVERLAY)
-                "linear-dodge" -> PorterDuffXfermode(PorterDuff.Mode.ADD)
-                else -> null
-            }
-            when (layer.fill) {
-                FillKind.MEDIA_SLOT, FillKind.MEDIA_ASSET -> {
-                    val bitmap = bitmapForLayer(layer) ?: continue
-                    drawMediaLayer(canvas, width, height, layer, affine, bitmap)
-                }
-                FillKind.COLOR, FillKind.GRADIENT, FillKind.NONE -> {
-                    drawShapeLayer(canvas, width, height, layer, affine)
-                }
-            }
-        }
-        paint.xfermode = null
-        paint.shader = null
-    }
-
-    private fun bitmapForLayer(layer: AmLayer): Bitmap? {
-        if (layer.fill == FillKind.MEDIA_ASSET) {
-            return layer.assetFile?.let { assetBitmaps[it] }
-        }
-        val photo = photos.getOrNull(layer.slotIndex) ?: photos.lastOrNull() ?: return null
-        if (layer.mediaFill == "stretch" || layer.mediaWidth <= 0 || layer.mediaHeight <= 0) {
-            return photo
-        }
-        // mediaFill "fill": foto di-crop cover ke aspek slot aslinya.
-        val aspect = layer.mediaWidth.toFloat() / layer.mediaHeight.toFloat()
-        val key = "${layer.slotIndex}:$aspect"
-        croppedCache[key]?.let { return it }
-        val crop = coverCropRect(photo.width, photo.height, aspect)
-        val cropped = if (crop.width == photo.width && crop.height == photo.height) {
-            photo
-        } else {
-            Bitmap.createBitmap(photo, crop.left, crop.top, crop.width, crop.height)
-        }
-        croppedCache[key] = cropped
-        return cropped
-    }
-
-    private fun drawMediaLayer(
-        canvas: Canvas, width: Int, height: Int,
-        layer: AmLayer, affine: Affine, bitmap: Bitmap
-    ) {
-        val bw = bitmap.width.toFloat()
-        val bh = bitmap.height.toFloat()
-        matrix.setValues(
-            floatArrayOf(
-                affine.a * width / bw, affine.b * width / bh, affine.tx * width,
-                affine.c * height / bw, affine.d * height / bh, affine.ty * height,
-                0f, 0f, 1f
-            )
-        )
-        canvas.save()
-        canvas.concat(matrix)
-        shapePath(layer, bw, bh)
-        canvas.clipPath(path)
-        canvas.drawBitmap(bitmap, 0f, 0f, paint)
-        drawStrokeIfAny(canvas, layer, bw)
-        canvas.restore()
-    }
-
-    private fun drawShapeLayer(
-        canvas: Canvas, width: Int, height: Int, layer: AmLayer, affine: Affine
-    ) {
-        matrix.setValues(
-            floatArrayOf(
-                affine.a * width, affine.b * width, affine.tx * width,
-                affine.c * height, affine.d * height, affine.ty * height,
-                0f, 0f, 1f
-            )
-        )
-        canvas.save()
-        canvas.concat(matrix)
-        shapePath(layer, 1f, 1f)
-        if (layer.fill != FillKind.NONE) {
-            paint.style = Paint.Style.FILL
-            val gradient = layer.gradient
-            if (layer.fill == FillKind.GRADIENT && gradient != null) {
-                paint.shader = gradientCache.getOrPut(layer.index) {
-                    LinearGradient(
-                        gradient.startX, gradient.startY, gradient.endX, gradient.endY,
-                        gradient.startColor, gradient.endColor, Shader.TileMode.CLAMP
-                    )
-                }
-            } else {
-                paint.shader = null
-                // Alpha fillColor digabung dengan alpha layer.
-                val layerAlpha = paint.alpha
-                paint.color = layer.fillColor
-                paint.alpha = layerAlpha *
-                    android.graphics.Color.alpha(layer.fillColor) / 255
-            }
-            canvas.drawPath(path, paint)
-            paint.shader = null
-        }
-        drawStrokeIfAny(canvas, layer, 1f)
-        canvas.restore()
-    }
-
-    /** Path bentuk layer dalam koordinat lokal selebar [w] x setinggi [h]. */
-    private fun shapePath(layer: AmLayer, w: Float, h: Float) {
-        path.reset()
-        when (layer.shape) {
-            ".circle" -> path.addOval(RectF(0f, 0f, w, h), Path.Direction.CW)
-            ".roundrect" -> {
-                val radiusUnit = if (layer.layerWidth > 0f) {
-                    (layer.radius / layer.layerWidth).coerceIn(0f, 0.5f)
-                } else {
-                    0.05f
-                }
-                path.addRoundRect(
-                    RectF(0f, 0f, w, h), radiusUnit * w, radiusUnit * h, Path.Direction.CW
-                )
-            }
-            else -> path.addRect(RectF(0f, 0f, w, h), Path.Direction.CW)
-        }
-    }
-
-    private fun drawStrokeIfAny(canvas: Canvas, layer: AmLayer, localWidth: Float) {
-        if (layer.strokeSize <= 0f || layer.strokeColor == 0) return
-        val widthUnit = if (layer.layerWidth > 0f) {
-            layer.strokeSize / layer.layerWidth
-        } else {
-            0.01f
-        }
-        val layerAlpha = paint.alpha
-        paint.style = Paint.Style.STROKE
-        paint.shader = null
-        paint.color = layer.strokeColor
-        paint.alpha = layerAlpha * android.graphics.Color.alpha(layer.strokeColor) / 255
-        paint.strokeWidth = max(0.001f, widthUnit * localWidth)
-        canvas.drawPath(path, paint)
-        paint.style = Paint.Style.FILL
-    }
-
-    private fun drawSimple(canvas: Canvas, width: Int, height: Int, timeUs: Long) {
         canvas.drawColor(android.graphics.Color.BLACK)
         if (segments.isEmpty() || photos.isEmpty()) return
         val index = segmentIndexAt(segments, timeUs)
@@ -964,12 +739,6 @@ private class FrameDrawer(
     }
 
     fun release() {
-        for ((_, bitmap) in croppedCache) {
-            if (!bitmap.isRecycled && photos.none { it === bitmap }) bitmap.recycle()
-        }
-        croppedCache.clear()
-        for ((_, bitmap) in assetBitmaps) {
-            if (!bitmap.isRecycled) bitmap.recycle()
-        }
+        // Bitmap foto dimiliki sesi render, bukan drawer ini.
     }
 }
