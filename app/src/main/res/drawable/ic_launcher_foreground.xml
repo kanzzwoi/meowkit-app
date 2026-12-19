@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Ikon buatan sendiri: kepala kucing hitam sederhana di atas kuning. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- telinga kiri -->
+    <path
+        android:fillColor="#111111"
+        android:pathData="M30,44 L26,24 L46,34 Z" />
+    <!-- telinga kanan -->
+    <path
+        android:fillColor="#111111"
+        android:pathData="M78,44 L82,24 L62,34 Z" />
+    <!-- kepala -->
+    <path
+        android:fillColor="#111111"
+        android:pathData="M54,32 m-26,0 a26,24 0 1,0 52,0 a26,24 0 1,0 -52,0" />
+    <!-- mata -->
+    <path
+        android:fillColor="#FFD02F"
+        android:pathData="M43,52 m-3.5,0 a3.5,4.5 0 1,0 7,0 a3.5,4.5 0 1,0 -7,0" />
+    <path
+        android:fillColor="#FFD02F"
+        android:pathData="M65,52 m-3.5,0 a3.5,4.5 0 1,0 7,0 a3.5,4.5 0 1,0 -7,0" />
+    <!-- hidung + mulut -->
+    <path
+        android:fillColor="#FFD02F"
+        android:pathData="M50,63 h8 l-4,4.5 Z" />
+    <path
+        android:strokeColor="#FFD02F"
+        android:strokeWidth="2.4"
+        android:strokeLineCap="round"
+        android:pathData="M54,67.5 q0,4 -5,4 M54,67.5 q0,4 5,4" />
+    <!-- kumis -->
+    <path
+        android:strokeColor="#111111"
+        android:strokeWidth="2.4"
+        android:strokeLineCap="round"
+        android:pathData="M14,58 L28,61 M15,68 L28,66 M94,58 L80,61 M93,68 L80,66" />
+</vector>

@@ -1,0 +1,58 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build release APK (debug signing, lihat README)
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --stacktrace
+
+      - name: Siapkan nama file APK
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk dist/meowkit-v0.1.0.apk
+          ls -lh dist/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: meowkit-v0.1.0-apk
+          path: dist/meowkit-v0.1.0.apk
+
+      - name: Buat / perbarui GitHub Release v0.1.0
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.1.0
+          name: Meowkit v0.1.0
+          body: |
+            Aplikasi Android Meowkit v0.1.0.
+
+            - Tab Beranda: web Meowkit (meowkit.zone.id) di dalam aplikasi, unduhan masuk folder Download.
+            - Tab Template: katalog template viral + preview video + pilih foto sesuai slot.
+            - Export/render template di HP belum tersedia di versi ini (masih dalam pengerjaan).
+
+            Install: unduh `meowkit-v0.1.0.apk`, buka file-nya, izinkan install dari sumber tidak dikenal bila diminta Android.
+            APK v1 ditandatangani debug key.
+          files: dist/meowkit-v0.1.0.apk
