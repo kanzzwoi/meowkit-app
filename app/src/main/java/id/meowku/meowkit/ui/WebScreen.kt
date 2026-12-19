@@ -70,7 +70,7 @@ private fun isBlockedDownloadName(fileName: String): Boolean =
 private fun isMeowkitHost(host: String?): Boolean =
     host != null && (host == MEOWKIT_HOST || host.endsWith(".$MEOWKIT_HOST"))
 
-const val APP_USER_AGENT_MARKER = "MeowkitApp/0.2.2"
+const val APP_USER_AGENT_MARKER = "MeowkitApp/0.3.0"
 
 /** Jembatan JS untuk unduhan blob: (hasil fitur downloader/HD di web). */
 class BlobDownloadBridge(private val context: Context) {
@@ -281,14 +281,14 @@ fun WebScreen(isActiveTab: Boolean) {
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize().background(Neo.Bg)) {
+    Box(modifier = Modifier.fillMaxSize().background(Mk.Bg)) {
         AndroidView(factory = { webView }, modifier = Modifier.fillMaxSize())
 
         if (progress in 1..99) {
             LinearProgressIndicator(
                 progress = { progress / 100f },
-                color = Neo.Ink,
-                trackColor = Neo.Yellow,
+                color = Mk.Accent,
+                trackColor = Mk.AccentSoft,
                 modifier = Modifier.fillMaxWidth().align(Alignment.TopCenter)
             )
         }
@@ -297,16 +297,16 @@ fun WebScreen(isActiveTab: Boolean) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Neo.Bg)
+                    .background(Mk.Bg)
                     .padding(24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Spacer(Modifier.height(80.dp))
-                Text("Yah, gagal dimuat", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Neo.Ink)
+                Text("Yah, gagal dimuat", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Mk.Ink)
                 Spacer(Modifier.height(8.dp))
-                Text(msg, color = Neo.Muted, textAlign = TextAlign.Center)
+                Text(msg, color = Mk.Muted, textAlign = TextAlign.Center)
                 Spacer(Modifier.height(20.dp))
-                NeoButton(text = "Coba lagi") {
+                MkButton(text = "Coba lagi") {
                     loadError = null
                     webView.reload()
                 }
