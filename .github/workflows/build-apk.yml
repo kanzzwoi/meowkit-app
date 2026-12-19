@@ -51,13 +51,13 @@ jobs:
       - name: Siapkan nama file APK
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk dist/meowkit-v0.2.2.apk
+          cp app/build/outputs/apk/release/app-release.apk dist/meowkit-v0.3.0.apk
           ls -lh dist/
 
       - name: Verifikasi tanda tangan release key
         run: |
           APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
-          "$APKSIGNER" verify --print-certs dist/meowkit-v0.2.2.apk | tee /tmp/certs.txt
+          "$APKSIGNER" verify --print-certs dist/meowkit-v0.3.0.apk | tee /tmp/certs.txt
           DIGEST=$(grep -i "SHA-256 digest" /tmp/certs.txt | head -1 | sed 's/.*: //' | tr -d ': ' | tr 'A-F' 'a-f')
           echo "Signer SHA-256: $DIGEST"
           test "$DIGEST" = "922907ccfa442d90b505b777461b9f2004ba6255b880f2e2abfdc41fa8ddfa01"
@@ -65,25 +65,27 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: meowkit-v0.2.2-apk
-          path: dist/meowkit-v0.2.2.apk
+          name: meowkit-v0.3.0-apk
+          path: dist/meowkit-v0.3.0.apk
 
-      - name: Buat / perbarui GitHub Release v0.2.2
+      - name: Buat / perbarui GitHub Release v0.3.0
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.2.2
-          name: Meowkit v0.2.2
+          tag_name: v0.3.0
+          name: Meowkit v0.3.0
           body: |
-            Aplikasi Android Meowkit v0.2.2 — perapian keamanan kode, fitur sama seperti v0.2.1.
+            Aplikasi Android Meowkit v0.3.0 — perombakan besar tab Template.
 
-            - Izin DUMP bawaan library dicabut; aplikasi hanya meminta INTERNET dan ACCESS_NETWORK_STATE.
-            - WebView terkunci ke meowkit.zone.id: tautan situs luar dibuka di browser, akses berkas lokal dan konten campuran dimatikan.
-            - Unduhan dari aplikasi dibatasi HTTPS/blob dan menolak berkas install/eksekusi (APK, EXE, dll).
-            - Build release kini diminify R8 + shrink resources.
-            - Tab Beranda: web Meowkit di dalam aplikasi, unduhan masuk folder Download.
-            - Tab Template: katalog template viral, preview, export MP4 langsung di HP.
+            - Tampilan native baru yang bersih dan sederhana; semua tombol utama selebar penuh.
+            - Katalog memuat seluruh template (419) halaman demi halaman; posisi scroll, filter, dan pencarian dipertahankan saat kembali dari detail/editor.
+            - Foto diisi per kotak slot: ketuk kotak untuk memilih, mengganti, atau menghapus foto slot itu saja.
+            - Editor dengan preview video langsung memakai foto kamu: play/pause, scrubber, dan musik template ikut bunyi. Preview dan export memakai jalur render yang sama.
+            - Efek template Alight Motion kini dirender memakai shader aslinya yang diunduh runtime (tile, motion blur, exposure, wave warp, lift, gaussian blur, wipe, luma key, shadow, dll), termasuk grup bersarang (embed) dan teks yang digambar ulang. Yang masih belum bisa dirender didaftar jujur di aplikasi.
+            - Template CapCut tetap mode sederhana mengikuti timing slot + musik, dilabeli jujur.
+            - Tab Beranda tetap web Meowkit di dalam aplikasi, unduhan masuk folder Download.
+            - Izin tetap hanya INTERNET dan ACCESS_NETWORK_STATE.
 
-            Pengguna v0.2.1 bisa langsung install menimpa (release key sama). Pengguna v0.2.0 (debug key) tetap harus uninstall dulu.
+            Pengguna v0.2.1/v0.2.2 bisa langsung install menimpa (release key sama). Pengguna v0.2.0 (debug key) tetap harus uninstall dulu.
 
-            Install: unduh `meowkit-v0.2.2.apk`, buka file-nya, izinkan install dari sumber tidak dikenal bila diminta Android.
-          files: dist/meowkit-v0.2.2.apk
+            Install: unduh `meowkit-v0.3.0.apk`, buka file-nya, izinkan install dari sumber tidak dikenal bila diminta Android.
+          files: dist/meowkit-v0.3.0.apk
