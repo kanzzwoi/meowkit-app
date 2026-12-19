@@ -12,12 +12,13 @@ import kotlin.math.roundToInt
  * Bukti format Alight Motion (template 208, dicek 19 Des 2026):
  * - `scene.root.layers[]` urut depan-ke-belakang; gambar dari belakang:
  *   urutkan z menaik, lalu indeks array menurun.
- * - `prelude.acLayerToScreen` matriks 4x4 row-major yang memetakan
- *   koordinat normal layer (0..1, 0..1) ke koordinat normal layar:
- *   layarX = m[0]*u + m[1]*v + m[3], layarY = m[4]*u + m[5]*v + m[7].
- *   Terbukti: titik tengah layer (0.5,0.5) selalu mendarat tepat di
- *   `acLayerCenterNorm`, dan simulasi render Python cocok dengan frame
- *   preview template (selain efek shader).
+ * - `prelude.acLayerToScreen` matriks 4x4 row-major koordinat GL
+ *   BOTTOM-origin: acLayerCenterNorm = [cx/W, 1-cy/H] (terbukti data
+ *   template 295, 19 Des 2026). Memperlakukan-nya top-origin membuat
+ *   posisi y tercermin vertikal (teks embed tampil kiri-atas padahal
+ *   aslinya kiri-bawah). Affine.fromMatrix16 mengonversi ke
+ *   top-origin canvas: x'=a*u-b*v+(tx+b), y'=-c*u+d*v+(1-ty-d),
+ *   dengan (u,v) lokal v ke bawah. Ukuran/skala tidak berubah.
  * - Nilai animasi di-bake per frame di tracks.bin.gz (Float32 LE):
  *   referensi {t, s} dibaca buf[t + frameRelatif * s + i].
  */
@@ -33,10 +34,17 @@ data class Affine(
     companion object {
         val IDENTITY = Affine(1f, 0f, 0f, 0f, 1f, 0f)
 
-        /** Matriks 4x4 row-major acLayerToScreen -> affine normal-ke-normal. */
+        /**
+         * Matriks acLayerToScreen (GL bottom-origin) -> affine
+         * top-origin untuk canvas/quad. Scale/pivot/center sudah
+         * baked di matriks, jangan diterapkan ulang. held adalah
+         * rect clip norm scene, bukan input transform.
+         */
         fun fromMatrix16(m: FloatArray): Affine {
             if (m.size < 8) return IDENTITY
-            return Affine(m[0], m[1], m[3], m[4], m[5], m[7])
+            val a = m[0]; val b = m[1]; val tx = m[3]
+            val c = m[4]; val d = m[5]; val ty = m[7]
+            return Affine(a, -b, tx + b, -c, d, 1f - ty - d)
         }
     }
 }
@@ -50,6 +58,25 @@ data class TrackRef(val offset: Int, val stride: Int) {
         val maxIdx = max(0, bufferSize - stride)
         return idx.coerceIn(0L, maxIdx.toLong()).toInt()
     }
+}
+
+/** Animasi satu potong teks dari track parts.mb pada satu frame. */
+data class PartAnim(val rotationDeg: Float, val offsetY: Float, val alpha: Float)
+
+/**
+ * parts.mb = track stride-4 [rotasiDerajat, offsetY, alpha, 0],
+ * baked per frame (terbukti template 295/357: hanya alpha reveal
+ * bergiliran per potong; 59: rotasi -15->0 + offset meluruh).
+ * Tanpa mb -> statis penuh (perilaku lama).
+ */
+fun partAnimAt(mb: ParamValue?, relFrame: Int, tracks: FloatArray?): PartAnim {
+    if (mb == null) return PartAnim(0f, 0f, 1f)
+    val v = mb.at(relFrame, tracks)
+    return PartAnim(
+        rotationDeg = v.getOrElse(0) { 0f },
+        offsetY = v.getOrElse(1) { 0f },
+        alpha = v.getOrElse(2) { 1f }.coerceIn(0f, 1f)
+    )
 }
 
 /**
