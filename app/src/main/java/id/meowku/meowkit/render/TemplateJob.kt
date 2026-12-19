@@ -128,6 +128,16 @@ class AmEffect(
     val params: Map<String, ParamValue>
 )
 
+/**
+ * Satu potong teks per-huruf/per-baris: [tile] = potongan strip glyph
+ * program liveText (fraksi ukuran program), [rect] = posisi potongan
+ * itu di layer (fraksi ukuran layer). Kelas teks ini (mis. template
+ * 295 "Yukaapleset") program-nya strip panjang 2090x102, bukan bitmap
+ * teks utuh, jadi menggambar program utuh ke box menghasilkan strip
+ * gepeng yang tidak terbaca.
+ */
+class TextPart(val tile: FloatArray, val rect: FloatArray)
+
 class TextSpec(
     val text: String,
     val align: String,
@@ -138,7 +148,8 @@ class TextSpec(
     val rect: FloatArray = box, // batas teks normal layer (fallback box nol)
     val layerWidthPx: Float = 0f, // acLayerSize: box anisotropik thd ini
     val layerHeightPx: Float = 0f,
-    val programKey: String? = null // kunci program glyph liveText (content.files[0])
+    val programKey: String? = null, // kunci program glyph liveText (content.files[0])
+    val parts: List<TextPart> = emptyList()
 )
 
 class AmLayer(
@@ -569,6 +580,19 @@ object TemplateJob {
                     ?: floatArrayOf(0f, 0f, 1f, 1f)
                 val fill = colorFromArray(content.optJSONArray("fillColor"))
                 val stroke = colorFromArray(content.optJSONArray("strokeColor"))
+                // Potongan per-huruf/per-baris: tile di strip glyph,
+                // rect posisi di layer. Tanpa ini teks kelas strip
+                // (template 295/357/59) tidak terbaca sama sekali.
+                val parts = mutableListOf<TextPart>()
+                val partsArr = content.optJSONArray("parts")
+                if (partsArr != null) {
+                    for (i in 0 until partsArr.length()) {
+                        val p = partsArr.optJSONObject(i) ?: continue
+                        val tile = rectOf(p.optJSONArray("tile")) ?: continue
+                        val partRect = rectOf(p.optJSONArray("rect")) ?: continue
+                        parts += TextPart(tile, partRect)
+                    }
+                }
                 return base(
                     kind = LayerKind.TEXT,
                     textSpec = TextSpec(
@@ -581,7 +605,8 @@ object TemplateJob {
                         rect = rect ?: box,
                         layerWidthPx = layerSize?.getOrNull(0) ?: 0f,
                         layerHeightPx = layerSize?.getOrNull(1) ?: 0f,
-                        programKey = programKey
+                        programKey = programKey,
+                        parts = parts
                     )
                 )
             }
