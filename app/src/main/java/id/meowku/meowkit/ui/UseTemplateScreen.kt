@@ -67,6 +67,14 @@ import androidx.media3.exoplayer.ExoPlayer
 import coil.compose.AsyncImage
 import id.meowku.meowkit.data.TemplateItem
 import id.meowku.meowkit.render.ExportResult
+import id.meowku.meowkit.render.MusicPlayerState
+import id.meowku.meowkit.render.MusicSyncAction
+import id.meowku.meowkit.render.MusicSyncInput
+import id.meowku.meowkit.render.MusicSyncStateHolder
+import id.meowku.meowkit.render.audioCacheUsable
+import id.meowku.meowkit.render.audioDownloadComplete
+import id.meowku.meowkit.render.musicSyncDecision
+import id.meowku.meowkit.render.neededAudioDurationMs
 import id.meowku.meowkit.render.ExportSettings
 import id.meowku.meowkit.render.RenderPlan
 import id.meowku.meowkit.render.RenderSession
@@ -145,53 +153,124 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
         }
     }
     DisposableEffect(musicPlayer) { onDispose { musicPlayer.release() } }
+    var loadedAudioUrl by remember(item.id) { mutableStateOf<String?>(null) }
+    val musicSyncHolder = remember(item.id) { MusicSyncStateHolder() }
+    val lastMusicSession = remember(item.id) { arrayOf<RenderSession?>(null) }
+    /**
+     * Satu-satunya jalur seek/play musik preview. Semua pemicu
+     * (sinkron berkala 1 dtk, replay, selesai scrub, sesi render siap,
+     * media baru dimuat) lewat sini; keputusan murninya di
+     * [musicSyncDecision]: target ter-clamp ke durasi media, pause di
+     * luar jendela audio, guard STATE_ENDED (tidak ada play() polos
+     * yang me-restart lagu dari 0 — akar loop potongan awal tiap
+     * ±1 detik), dan backoff bila seek koreksi gagal berulang.
+     * Pause langsung di luar fungsi ini hanya pengaman berhenti
+     * (rebuild sesi, export), tidak pernah seek/play.
+     */
     fun syncMusic(posUs: Long, forceSeek: Boolean = false) {
         val currentPlan = plan ?: return
         if (currentPlan.audioUrl == null) return
         val timelineStartMs = (currentPlan.audioTimelineStartS * 1000).toLong()
-        val posMs = posUs / 1000
-        val targetMs = (currentPlan.audioStartS * 1000).toLong() +
-            (posMs - timelineStartMs).coerceAtLeast(0L)
+        val firstTrack = currentPlan.audioTracks.firstOrNull()
+        val timelineEndMs = if (firstTrack != null && firstTrack.durS > 0) {
+            timelineStartMs + (firstTrack.durS * 1000).toLong()
+        } else {
+            0L
+        }
+        val audioStartMs = (currentPlan.audioStartS * 1000).toLong()
+        val nowMs = System.currentTimeMillis()
+        // Seek eksplisit ganda ke target sama dalam sekejap (mis.
+        // selesai scrub lalu efek playback jalan lagi) cukup sekali;
+        // yang kedua turun jadi sinkron biasa dan dijaga aturan
+        // seek-pending di musicSyncDecision.
+        val approxTargetMs = audioStartMs +
+            (posUs / 1000 - timelineStartMs).coerceAtLeast(0L)
+        val lastSeekTarget = musicSyncHolder.state.lastSeekTargetMs
+        val duplicateForceSeek = forceSeek && lastSeekTarget != null &&
+            kotlin.math.abs(lastSeekTarget - approxTargetMs) <= 250L &&
+            nowMs - musicSyncHolder.state.lastSeekAtMs in 0..400L
         try {
-            // Koreksi drift jangan memotong bunyi: seek hanya bila
-            // meleset jauh dan player tidak sedang buffering. Seek
-            // berulang saat buffering = lagu patah-patah/hilang.
-            val buffering = musicPlayer.playbackState ==
-                androidx.media3.common.Player.STATE_BUFFERING
-            if (forceSeek ||
-                (!buffering &&
-                    kotlin.math.abs(musicPlayer.currentPosition - targetMs) > 750)
-            ) {
-                musicPlayer.seekTo(targetMs)
+            val playerState = when (musicPlayer.playbackState) {
+                androidx.media3.common.Player.STATE_ENDED -> MusicPlayerState.ENDED
+                androidx.media3.common.Player.STATE_BUFFERING -> MusicPlayerState.BUFFERING
+                androidx.media3.common.Player.STATE_READY -> MusicPlayerState.READY
+                else -> MusicPlayerState.IDLE
             }
-            // Musik hanya bunyi di jendela timeline-nya dan berhenti di akhir.
-            if (playing && !ended && !scrubbing && !exporting && posMs >= timelineStartMs) {
-                musicPlayer.play()
-            } else {
-                musicPlayer.pause()
+            val decision = musicSyncDecision(
+                MusicSyncInput(
+                    positionMs = posUs / 1000,
+                    timelineStartMs = timelineStartMs,
+                    timelineEndMs = timelineEndMs,
+                    templateDurationMs = durationUs / 1000,
+                    audioStartMs = audioStartMs,
+                    mediaDurationMs = musicPlayer.duration.takeIf { it > 0L },
+                    playerPositionMs = musicPlayer.currentPosition.coerceAtLeast(0L),
+                    playerState = playerState,
+                    mediaLoaded = loadedAudioUrl != null,
+                    // Musik hanya bunyi saat visual benar-benar jalan:
+                    // pause selama scrub, export, dan rebuild sesi
+                    // ganti foto supaya tidak mendahului visual yang
+                    // membeku sampai ENDED lalu restart dari 0.
+                    wantsPlay = playing && !ended && !scrubbing && !exporting &&
+                        !preparing && session != null,
+                    muted = muted,
+                    forceSeek = forceSeek && !duplicateForceSeek,
+                    nowMs = nowMs,
+                    state = musicSyncHolder.state
+                )
+            )
+            musicSyncHolder.state = decision.nextState
+            musicPlayer.volume = decision.volume
+            when (decision.action) {
+                MusicSyncAction.SEEK_AND_PLAY -> {
+                    decision.seekToMs?.let { musicPlayer.seekTo(it) }
+                    musicPlayer.play()
+                }
+                MusicSyncAction.SEEK_AND_PAUSE -> {
+                    decision.seekToMs?.let { musicPlayer.seekTo(it) }
+                    musicPlayer.pause()
+                }
+                MusicSyncAction.PLAY -> musicPlayer.play()
+                MusicSyncAction.PAUSE -> musicPlayer.pause()
             }
         } catch (e: Exception) {
             // Sinkron musik usaha terbaik.
         }
     }
 
-    var loadedAudioUrl by remember(item.id) { mutableStateOf<String?>(null) }
     LaunchedEffect(plan?.audioUrl) {
-        val url = plan?.audioUrl ?: return@LaunchedEffect
+        val currentPlan = plan ?: return@LaunchedEffect
+        val url = currentPlan.audioUrl ?: return@LaunchedEffect
         if (url == loadedAudioUrl) return@LaunchedEffect
+        // Media lama tidak boleh bunyi untuk plan baru selama unduh.
+        loadedAudioUrl = null
+        try {
+            musicPlayer.pause()
+        } catch (e: Exception) {
+            // Abaikan.
+        }
         try {
             // Unduh musik sekali ke cache lalu putar dari file lokal:
             // streaming sambil render GL bikin lagu patah-patah/hilang.
+            // Cache ditulis atomik dan tervalidasi (Content-Length +
+            // durasi vs kebutuhan jendela); cache lama yang terpotong
+            // diinvalidasi dan diunduh ulang, bukan dipakai selamanya
+            // sampai seek gagal dan lagu ngeloop di awal.
+            val timelineStartMs = (currentPlan.audioTimelineStartS * 1000).toLong()
+            val firstTrack = currentPlan.audioTracks.firstOrNull()
+            val timelineEndMs = if (firstTrack != null && firstTrack.durS > 0) {
+                timelineStartMs + (firstTrack.durS * 1000).toLong()
+            } else {
+                0L
+            }
+            val neededMs = neededAudioDurationMs(
+                audioStartMs = (currentPlan.audioStartS * 1000).toLong(),
+                timelineStartMs = timelineStartMs,
+                timelineEndMs = timelineEndMs,
+                templateDurationMs = (currentPlan.durationS * 1000).toLong()
+            )
             val cacheFile = withContext(Dispatchers.IO) {
-                val dir = java.io.File(context.cacheDir, "template-audio")
-                    .apply { mkdirs() }
-                val file = java.io.File(dir, "${item.id}.bin")
-                if (!file.exists() || file.length() == 0L) {
-                    val bytes = id.meowku.meowkit.render.TemplateJob
-                        .downloadBytes(url)
-                    file.writeBytes(bytes)
-                }
-                file
+                ensureValidatedAudioCache(context.cacheDir, item.id, url, neededMs)
             }
             musicPlayer.setMediaItem(MediaItem.fromUri(Uri.fromFile(cacheFile)))
             musicPlayer.prepare()
@@ -200,11 +279,13 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            // Cache gagal: jatuh ke streaming langsung.
+            // Cache gagal/tidak utuh: jatuh ke streaming langsung,
+            // tetap lewat guard sinkron yang sama.
             try {
                 musicPlayer.setMediaItem(MediaItem.fromUri(url))
                 musicPlayer.prepare()
                 loadedAudioUrl = url
+                syncMusic(positionUs, forceSeek = true)
             } catch (e2: Exception) {
                 // Musik preview gagal bukan alasan editor berhenti.
             }
@@ -255,6 +336,15 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
     LaunchedEffect(plan, photos) {
         val currentPlan = plan ?: return@LaunchedEffect
         if (photos.size != currentPlan.slotCount) return@LaunchedEffect
+        // Pause musik selama rebuild sesi (ganti/crop/hapus foto):
+        // visual membeku, musik yang terus jalan akan mendahului
+        // sampai ENDED lalu restart dari 0. Dilanjutkan lagi lewat
+        // seek eksplisit syncMusic begitu sesi baru siap.
+        try {
+            musicPlayer.pause()
+        } catch (e: Exception) {
+            // Abaikan.
+        }
         preparing = true
         delay(250)
         val old = session
@@ -290,9 +380,16 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
             } catch (e: Exception) {
                 // Frame sesekali gagal tidak menghentikan editor.
             }
-            syncMusic(positionUs)
+            // Sesi baru siap sesudah rebuild: posisikan musik sekali
+            // secara eksplisit walau sedang pause, supaya resume
+            // langsung sinkron. Scrub tidak seek di sini; seek-nya
+            // satu jalur saat scrub selesai.
+            val sessionChanged = lastMusicSession[0] !== currentSession
+            lastMusicSession[0] = currentSession
+            syncMusic(positionUs, forceSeek = sessionChanged && !scrubbing)
             return@LaunchedEffect
         }
+        lastMusicSession[0] = currentSession
         var startPos = positionUs
         var startNanos = System.nanoTime()
         var lastSyncMs = 0L
@@ -320,7 +417,7 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
                 }
                 break
             }
-            // Jaga sinkron musik selama jalan (drift >250ms dikoreksi).
+            // Jaga sinkron musik selama jalan (drift >750ms dikoreksi).
             val nowMs = System.currentTimeMillis()
             if (nowMs - lastSyncMs >= 1_000) {
                 lastSyncMs = nowMs
@@ -329,13 +426,11 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
         }
     }
 
-    // Setelah ganti/crop/hapus foto, sesi render dibangun ulang dan
-    // musik bisa tertinggal pause/hilang: sinkronkan ulang eksplisit
-    // begitu foto berubah, tanpa workaround matikan-nyalakan suara.
-    LaunchedEffect(photos) {
-        delay(350)
-        syncMusic(positionUs, forceSeek = true)
-    }
+    // Sesudah ganti/crop/hapus foto tidak ada sinkron paksa berbasis
+    // timer: musik pause selama rebuild (efek plan/photos di atas)
+    // dan dilanjutkan seek eksplisit syncMusic saat sesi baru siap
+    // (efek playback). Timer 350 ms lama memaksa play selagi visual
+    // masih membeku, musik mendahului sampai ENDED lalu ngeloop.
 
     val singlePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
@@ -489,7 +584,9 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
                     .border(2.dp, Mk.Ink, CircleShape)
                     .clickable(enabled = session != null && !exporting) {
                         if (ended) {
-                            // Putar ulang dari awal.
+                            // Putar ulang dari awal: efek playback
+                            // jalan lagi dan seek eksplisit syncMusic
+                            // ke 0 (satu jalur, guard ENDED di sana).
                             ended = false
                             positionUs = 0L
                             playing = true
@@ -525,6 +622,8 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
                 scrubbing = true
                 positionUs = (value * durationUs).toLong()
                 if (positionUs < durationUs) ended = false
+                // Pause selama scrub; seek-nya sekali saat selesai.
+                syncMusic(positionUs)
             },
             onValueChangeFinished = {
                 scrubbing = false
@@ -1019,5 +1118,166 @@ private fun SlotStripBox(
         ) {
             Text("✎", fontSize = 12.sp, color = Mk.Ink, fontWeight = FontWeight.Bold)
         }
+    }
+}
+
+/**
+ * Cache musik template yang atomik dan tervalidasi.
+ *
+ * File lama dari penulisan tidak atomik bisa terpotong di tengah
+ * (app mati / unduhan putus) lalu dipakai selamanya: durasi media
+ * jadi pendek, seek ke target timeline gagal mendarat, player ENDED,
+ * dan lagu restart dari 0 tiap sinkron. Di sini:
+ * - Cache hanya dipakai bila ukurannya cocok dengan catatan validasi
+ *   (file `.meta` berisi URL + ukuran unduhan utuh), atau — untuk
+ *   cache lama tanpa catatan — durasinya masuk akal vs kebutuhan
+ *   jendela audio. Selain itu diinvalidasi dan diunduh ulang.
+ * - Unduhan ditulis ke file `.tmp`, diverifikasi Content-Length dan
+ *   durasi, baru di-rename ke nama final (atomik di direktori sama).
+ *   Unduhan tidak utuh tidak pernah jadi cache; dicoba sekali lagi,
+ *   lalu pemanggil jatuh ke streaming.
+ */
+private fun ensureValidatedAudioCache(
+    cacheDir: java.io.File,
+    itemId: String,
+    url: String,
+    neededDurationMs: Long
+): java.io.File {
+    val dir = java.io.File(cacheDir, "template-audio").apply { mkdirs() }
+    val file = java.io.File(dir, "$itemId.bin")
+    val metaFile = java.io.File(dir, "$itemId.bin.meta")
+    val validatedBytes = readAudioCacheMeta(metaFile, url)
+    if (file.exists()) {
+        val durationMs = probeAudioDurationMs(file)
+        if (audioCacheUsable(file.length(), validatedBytes, durationMs, neededDurationMs)) {
+            if (validatedBytes == null) {
+                // Cache lama terbukti utuh dari durasinya: adopsi
+                // dengan catatan validasi supaya tidak dicek ulang
+                // dengan curiga setiap kali.
+                writeAudioCacheMeta(metaFile, url, file.length(), durationMs)
+            }
+            return file
+        }
+        // Cache terpotong / URL berubah / ukuran berubah: invalidasi.
+        file.delete()
+        metaFile.delete()
+    }
+    repeat(2) {
+        val tmpFile = java.io.File(dir, "$itemId.bin.tmp")
+        tmpFile.delete()
+        try {
+            val (bytesWritten, contentLength) = downloadAudioToFile(url, tmpFile)
+            val durationMs = probeAudioDurationMs(tmpFile)
+            if (audioDownloadComplete(
+                    bytesWritten, contentLength, durationMs, neededDurationMs
+                )
+            ) {
+                if (!tmpFile.renameTo(file)) {
+                    file.delete()
+                    check(tmpFile.renameTo(file)) { "Cache musik gagal disimpan" }
+                }
+                writeAudioCacheMeta(metaFile, url, file.length(), durationMs)
+                return file
+            }
+            // Tidak utuh (Content-Length tidak cocok / durasi jauh
+            // di bawah kebutuhan tanpa Content-Length): jangan cache.
+            tmpFile.delete()
+        } catch (e: Exception) {
+            tmpFile.delete()
+            throw e
+        }
+    }
+    throw IllegalStateException("Unduhan musik tidak utuh")
+}
+
+/** Unduh [url] ke [target]; return (byte tertulis, Content-Length). */
+private fun downloadAudioToFile(
+    url: String,
+    target: java.io.File
+): Pair<Long, Long> {
+    val conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
+        connectTimeout = 15_000
+        readTimeout = 60_000
+        setRequestProperty("User-Agent", "MeowkitApp (Android)")
+        // Identity supaya Content-Length berarti byte file sebenarnya.
+        setRequestProperty("Accept-Encoding", "identity")
+    }
+    try {
+        val code = conn.responseCode
+        check(code in 200..299) { "Server musik balas kode $code" }
+        val contentLength = conn.contentLengthLong
+        var written = 0L
+        conn.inputStream.use { input ->
+            java.io.FileOutputStream(target).use { output ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    output.write(buf, 0, n)
+                    written += n
+                }
+                output.flush()
+                output.channel.force(true)
+            }
+        }
+        return written to contentLength
+    } finally {
+        conn.disconnect()
+    }
+}
+
+/** Durasi audio file (ms) via metadata; null bila tidak terbaca. */
+private fun probeAudioDurationMs(file: java.io.File): Long? {
+    val retriever = android.media.MediaMetadataRetriever()
+    return try {
+        retriever.setDataSource(file.absolutePath)
+        retriever.extractMetadata(
+            android.media.MediaMetadataRetriever.METADATA_KEY_DURATION
+        )?.toLongOrNull()?.takeIf { it > 0L }
+    } catch (e: Exception) {
+        null
+    } finally {
+        try {
+            retriever.release()
+        } catch (e: Exception) {
+            // Abaikan.
+        }
+    }
+}
+
+/** Ukuran tervalidasi dari catatan cache; null bila tidak ada/URL beda. */
+private fun readAudioCacheMeta(metaFile: java.io.File, url: String): Long? {
+    return try {
+        if (!metaFile.exists()) return null
+        val fields = metaFile.readLines().mapNotNull { line ->
+            val idx = line.indexOf('=')
+            if (idx <= 0) null else line.substring(0, idx) to line.substring(idx + 1)
+        }.toMap()
+        if (fields["url"] != url) null
+        else fields["bytes"]?.toLongOrNull()?.takeIf { it > 0L }
+    } catch (e: Exception) {
+        null
+    }
+}
+
+/** Tulis catatan validasi cache secara atomik (tmp + rename). */
+private fun writeAudioCacheMeta(
+    metaFile: java.io.File,
+    url: String,
+    bytes: Long,
+    durationMs: Long?
+) {
+    try {
+        val tmpFile = java.io.File(metaFile.parentFile, metaFile.name + ".tmp")
+        tmpFile.writeText(
+            "url=$url\nbytes=$bytes\ndurationMs=${durationMs ?: -1L}\n"
+        )
+        if (!tmpFile.renameTo(metaFile)) {
+            metaFile.delete()
+            tmpFile.renameTo(metaFile)
+        }
+    } catch (e: Exception) {
+        // Catatan gagal ditulis bukan alasan musik gagal: cache akan
+        // divalidasi ulang dari durasinya pada pemakaian berikutnya.
     }
 }
