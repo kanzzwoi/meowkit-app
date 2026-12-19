@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  PlayerView dengan TextureView, bukan SurfaceView default programatik.
+  TextureView adalah view biasa sehingga menghormati clip Compose dan
+  clipChildren; SurfaceView mengabaikannya dan permukaan RESIZE_MODE_ZOOM
+  yang lebih besar dari kartu tembus ke kartu sebelah di katalog.
+-->
+<androidx.media3.ui.PlayerView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/player_texture_view"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    app:resize_mode="zoom"
+    app:surface_type="texture_view"
+    app:use_controller="false" />
