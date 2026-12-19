@@ -82,13 +82,20 @@ class RenderSession private constructor(
     /** Catatan shader yang gagal jalan di HP ini (diisi saat render). */
     fun runtimeNotes(): List<String> {
         if (engine.failedShaders.isEmpty()) return emptyList()
+        val notes = mutableListOf<String>()
         val names = engine.failedShaders
+            .filter { !it.startsWith("cc:") }
             .map { prettyEffectName(it.substringBefore("__")) }
             .distinct()
-        return listOf(
-            "Efek berikut tidak bisa jalan di HP ini dan dilewati: " +
+        if (names.isNotEmpty()) {
+            notes += "Efek berikut tidak bisa jalan di HP ini dan dilewati: " +
                 names.joinToString(", ") + "."
-        )
+        }
+        if (engine.failedShaders.any { it.startsWith("cc:") }) {
+            notes += "Sebagian shader pendekatan CapCut tidak bisa jalan " +
+                "di HP ini dan dilewati."
+        }
+        return notes
     }
 
     /** Render satu frame preview (resolusi lebih rendah, komposisi sama). */
@@ -119,6 +126,18 @@ class RenderSession private constructor(
                     engine.releaseTarget(comp)
                 }
             }
+            is CapCutPlan -> {
+                engine.init()
+                engine.makeCurrentPbuffer()
+                val comp = engine.renderCapCut(
+                    p, timeUs, width, height, photos, assetBitmaps
+                )
+                try {
+                    engine.readBitmap(comp, width, height, 0f)
+                } finally {
+                    engine.releaseTarget(comp)
+                }
+            }
         }
     }
 
@@ -144,6 +163,20 @@ class RenderSession private constructor(
                 )
                 try {
                     engine.blitToSurface(comp, surface, width, height, od, presentationTimeNs)
+                } finally {
+                    engine.releaseTarget(comp)
+                }
+            }
+            is CapCutPlan -> {
+                engine.init()
+                engine.makeCurrentPbuffer()
+                val comp = engine.renderCapCut(
+                    p, timeUs, width, height, photos, assetBitmaps
+                )
+                try {
+                    engine.blitToSurface(
+                        comp, surface, width, height, 0f, presentationTimeNs
+                    )
                 } finally {
                     engine.releaseTarget(comp)
                 }
@@ -208,6 +241,9 @@ class RenderSession private constructor(
         )
 
         private val dataCache = mutableMapOf<String, TemplateData>()
+
+        // Cache byte overlay CapCut per template id.
+        private val capCutCache = mutableMapOf<String, Map<String, ByteArray>>()
 
         /**
          * Siapkan sesi: unduh tracks + shader efek + aset gambar template,
@@ -332,6 +368,63 @@ class RenderSession private constructor(
                         slotStartsUs = plan.slotStartsUs,
                         reason = "Data gerakan template gagal diunduh."
                     )
+                }
+            }
+            if (plan is CapCutPlan) {
+                // Overlay foto/video bawaan CapCut: unduh sekali per
+                // template (cache byte), decode per sesi. Gagal unduh
+                // hanya menghilangkan overlay itu, bukan seluruh mode.
+                try {
+                    val cached = synchronized(capCutCache) { capCutCache[item.id] }
+                    val assetBytes = cached ?: run {
+                        val downloaded = mutableMapOf<String, ByteArray>()
+                        for ((materialId, url) in plan.assetUrls) {
+                            try {
+                                downloaded[materialId] =
+                                    TemplateJob.downloadBytes(url)
+                            } catch (e: Exception) {
+                                notes += "Satu overlay bawaan template " +
+                                    "gagal diunduh dan dilewati."
+                            }
+                        }
+                        downloaded.also {
+                            synchronized(capCutCache) { capCutCache[item.id] = it }
+                        }
+                    }
+                    for ((materialId, bytes) in assetBytes) {
+                        if (materialId in plan.videoAssetIds) {
+                            try {
+                                val dir = File(context.cacheDir, "template-video")
+                                    .apply { mkdirs() }
+                                val local = File(
+                                    dir,
+                                    item.id + "-cc-" + materialId.replace(
+                                        Regex("[^A-Za-z0-9._-]"), "_"
+                                    )
+                                )
+                                if (!local.exists() ||
+                                    local.length() != bytes.size.toLong()
+                                ) {
+                                    local.writeBytes(bytes)
+                                }
+                                videoFiles[materialId] = local
+                            } catch (e: Exception) {
+                                notes += "Video overlay template tidak " +
+                                    "bisa disiapkan dan dilewati."
+                            }
+                        } else {
+                            val decoded = VideoExporter.decodeBytes(bytes)
+                            if (decoded != null) {
+                                assetBitmaps[materialId] = decoded
+                            } else {
+                                notes += "Satu gambar overlay template " +
+                                    "tidak bisa dibaca dan dilewati."
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    notes += "Overlay bawaan template gagal diunduh, " +
+                        "foto tetap mengikuti gerakan template."
                 }
             }
             RenderSession(
