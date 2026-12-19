@@ -1,7 +1,6 @@
 package id.meowku.meowkit.render
 
 import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
@@ -81,7 +80,7 @@ class AdaptivePreviewController(
         if (samples <= warmupSamples) return longSide
         emaMs = if (emaMs < 0) frameMs else emaMs * 0.7 + frameMs * 0.3
 
-        if (emaMs > heavyMs) {
+        if (emaMs > heavyMs && frameMs > heavyMs) {
             heavyStreak++
             lightSinceMs = -1L
             if (heavyStreak >= downSamples &&
@@ -95,7 +94,7 @@ class AdaptivePreviewController(
                 // tingkat baru; mulai ukur lagi dari frame berikutnya.
                 emaMs = -1.0
             }
-        } else if (emaMs < lightMs) {
+        } else if (emaMs < lightMs && frameMs < lightMs) {
             heavyStreak = 0
             if (lightSinceMs < 0L) lightSinceMs = nowMs
             if (levelIndex > 0 &&
