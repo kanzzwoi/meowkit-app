@@ -11,6 +11,8 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
+import android.media.MediaMetadataRetriever
+import java.io.File
 import java.util.concurrent.Executors
 
 /**
@@ -31,13 +33,45 @@ class RenderSession private constructor(
     private val tracks: FloatArray?,
     shaderSources: Map<String, String>,
     liveText: LiveTextData? = null,
-    val notes: List<String>
+    val notes: List<String>,
+    private val videoFiles: Map<String, File> = emptyMap()
 ) {
+    // Frame video bawaan template, di-cache per file+waktu.
+    private val retrievers = mutableMapOf<String, MediaMetadataRetriever>()
+    private val videoFrameCache = mutableMapOf<String, Bitmap>()
+
+    private fun videoFrame(file: String, ms: Int): Bitmap? {
+        val key = "$file@$ms"
+        videoFrameCache[key]?.let { if (!it.isRecycled) return it }
+        val local = videoFiles[file] ?: return null
+        return try {
+            val retriever = retrievers.getOrPut(file) {
+                MediaMetadataRetriever().apply {
+                    setDataSource(local.absolutePath)
+                }
+            }
+            val frame = retriever.getFrameAtTime(
+                ms * 1000L, MediaMetadataRetriever.OPTION_CLOSEST
+            ) ?: return null
+            if (videoFrameCache.size > 48) {
+                for ((_, bmp) in videoFrameCache) {
+                    if (!bmp.isRecycled) bmp.recycle()
+                }
+                videoFrameCache.clear()
+            }
+            videoFrameCache[key] = frame
+            frame
+        } catch (e: Exception) {
+            null
+        }
+    }
     private val executor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "meowkit-render").apply { isDaemon = true }
     }
     val dispatcher: CoroutineDispatcher = executor.asCoroutineDispatcher()
-    private val engine = GlEngine(shaderSources, liveText)
+    private val engine = GlEngine(shaderSources, liveText) { file, ms ->
+        videoFrame(file, ms)
+    }
     private val simpleDrawer: SimpleFrameDrawer? =
         if (plan is SimplePlan) SimpleFrameDrawer(plan, photos) else null
 
@@ -153,6 +187,10 @@ class RenderSession private constructor(
             simpleDrawer?.release()
             for (bmp in photos) if (!bmp.isRecycled) bmp.recycle()
             for ((_, bmp) in assetBitmaps) if (!bmp.isRecycled) bmp.recycle()
+            for ((_, bmp) in videoFrameCache) if (!bmp.isRecycled) bmp.recycle()
+            videoFrameCache.clear()
+            for ((_, r) in retrievers) try { r.release() } catch (e: Exception) {}
+            retrievers.clear()
         }
         executor.shutdown()
     }
@@ -202,6 +240,7 @@ class RenderSession private constructor(
             var shaderSources: Map<String, String> = emptyMap()
             var liveText: LiveTextData? = null
             val assetBitmaps = mutableMapOf<String, Bitmap>()
+            val videoFiles = mutableMapOf<String, File>()
             if (plan is AmPlan) {
                 try {
                     val cached = synchronized(dataCache) { dataCache[item.id] }
@@ -258,7 +297,30 @@ class RenderSession private constructor(
                     liveText = data.liveText
                     notes += data.notes
                     for ((file, bytes) in data.assetBytes) {
-                        VideoExporter.decodeBytes(bytes)?.let { assetBitmaps[file] = it }
+                        val decoded = VideoExporter.decodeBytes(bytes)
+                        if (decoded != null) {
+                            assetBitmaps[file] = decoded
+                        } else {
+                            // Bukan gambar: video bawaan template. Simpan
+                            // ke cache supaya frame-nya bisa diambil
+                            // per waktu render (timesMs dari job).
+                            try {
+                                val dir = File(context.cacheDir, "template-video")
+                                    .apply { mkdirs() }
+                                val local = File(
+                                    dir,
+                                    item.id + "-" +
+                                        file.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                                )
+                                if (!local.exists() || local.length() != bytes.size.toLong()) {
+                                    local.writeBytes(bytes)
+                                }
+                                videoFiles[file] = local
+                            } catch (e: Exception) {
+                                notes += "Video bawaan template tidak bisa " +
+                                    "disiapkan dan dilewati."
+                            }
+                        }
                     }
                 } catch (e: Exception) {
                     notes += "Data gerakan template gagal diunduh, dipakai mode sederhana."
@@ -281,7 +343,8 @@ class RenderSession private constructor(
                 tracks = tracks,
                 shaderSources = shaderSources,
                 liveText = liveText,
-                notes = notes
+                notes = notes,
+                videoFiles = videoFiles
             )
         }
 

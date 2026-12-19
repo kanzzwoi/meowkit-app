@@ -86,7 +86,7 @@ fun partAnimAt(mb: ParamValue?, relFrame: Int, tracks: FloatArray?): PartAnim {
  * watermark 71-74 paling akhir = paling depan). Menggambar indeks
  * menurun membuat foto menutupi teks dan adjustment.
  */
-data class LayerOrderKey(val pinnedLast: Boolean, val z: Int, val index: Int) :
+data class LayerOrderKey(val pinnedLast: Boolean, val z: Float, val index: Int) :
     Comparable<LayerOrderKey> {
     override fun compareTo(other: LayerOrderKey): Int {
         if (pinnedLast != other.pinnedLast) return if (pinnedLast) 1 else -1

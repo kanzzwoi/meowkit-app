@@ -85,10 +85,10 @@ class RenderPlanTest {
         // z negatif paling belakang, pinnedLast paling depan.
         // Bukti template 295: foto slot 0-58, embed teks 69, watermark 71-74.
         val keys = listOf(
-            LayerOrderKey(false, 0, 0),
-            LayerOrderKey(false, 0, 5),
-            LayerOrderKey(false, -900, 3),
-            LayerOrderKey(true, 0, 1)
+            LayerOrderKey(false, 0f, 0),
+            LayerOrderKey(false, 0f, 5),
+            LayerOrderKey(false, -900.5f, 3),
+            LayerOrderKey(true, 0f, 1)
         )
         val sorted = keys.sorted()
         assertEquals(listOf(3, 0, 5, 1), sorted.map { it.index })

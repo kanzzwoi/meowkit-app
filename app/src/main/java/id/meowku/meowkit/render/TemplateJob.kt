@@ -24,6 +24,17 @@ import java.util.zip.GZIPInputStream
  * - [SimplePlan]: foto tampil full-frame mengikuti timing slot (CapCut,
  *   atau fallback bila data layer tidak bisa dibaca).
  */
+/** Satu track musik template: posisi timeline, titik mulai di file, volume. */
+class AudioTrackSpec(
+    val url: String,
+    val startS: Double,
+    val durS: Double,
+    val srcS: Double,
+    val volume: Float,
+    // Keyframe volume [waktuDetik, volume] bila ada (fade in/out).
+    val volumeKeyframes: List<FloatArray> = emptyList()
+)
+
 sealed interface RenderPlan {
     val durationS: Double
     val width: Int
@@ -36,6 +47,7 @@ sealed interface RenderPlan {
     val modeDescription: String
     val unsupported: List<String>
     val supportedEffects: List<String>
+    val audioTracks: List<AudioTrackSpec> get() = emptyList()
 }
 
 class AmPlan(
@@ -55,7 +67,8 @@ class AmPlan(
     val tracksFile: String?,
     val shaderFiles: Map<String, String>,
     val slotStartsUs: List<Long>,
-    val liveTextFile: String? = null
+    val liveTextFile: String? = null,
+    override val audioTracks: List<AudioTrackSpec> = emptyList()
 ) : RenderPlan {
     override val modeLabel: String = "Mode layer + efek template"
     override val modeDescription: String =
@@ -142,7 +155,9 @@ class TextPart(
     // Track animasi per potong [rotasi, offsetY, alpha, 0]; null = statis.
     val mb: ParamValue? = null,
     // Warna isi per potong [r,g,b,a] konstan/track; null = fill layer.
-    val fc: ParamValue? = null
+    val fc: ParamValue? = null,
+    // Matriks affine potong [a,b,c,d] konstan/track; null = identitas.
+    val ma: ParamValue? = null
 )
 
 class TextSpec(
@@ -184,7 +199,15 @@ class AmLayer(
     val strokeColor: Int,
     val strokeSize: Float,
     val embedScene: AmScene?,
-    val textSpec: TextSpec?
+    val textSpec: TextSpec?,
+    val layerHeight: Float = 0f,
+    // Titik poligon shape "poly": koordinat piksel layer berpusat, y ke atas.
+    val polyPoints: FloatArray? = null,
+    // Mask SDF: file outline + box [x,y,w,h] piksel layer berpusat.
+    val sdfFile: String? = null,
+    val sdfBox: FloatArray? = null,
+    // Video bawaan: waktu frame sumber (ms) per frame relatif layer.
+    val videoTimesMs: IntArray? = null
 ) {
     fun matrixAt(relFrame: Int, tracks: FloatArray?): Affine {
         val m = prelude["acLayerToScreen"] ?: return Affine.IDENTITY
@@ -202,7 +225,8 @@ class AmLayer(
                     e.groups.any { it.on?.needsTracks == true || it.iters?.needsTracks == true }
             } ||
             (textSpec?.parts?.any {
-                it.mb?.needsTracks == true || it.fc?.needsTracks == true
+                it.mb?.needsTracks == true || it.fc?.needsTracks == true ||
+                    it.ma?.needsTracks == true
             } == true) ||
             (embedScene?.layers?.any { it.needsTracks } == true) ||
             embedScene?.overdraw?.needsTracks == true
@@ -328,19 +352,43 @@ object TemplateJob {
         var audioUrl: String? = null
         var audioStartS = 0.0
         var audioTimelineStartS = 0.0
-        var extraAudio = false
+        val audioTracks = mutableListOf<AudioTrackSpec>()
         val audioArr = scene.optJSONArray("audio")
-        if (audioArr != null && audioArr.length() > 0) {
-            val first = audioArr.optJSONObject(0)
-            val file = first?.optString("file", "") ?: ""
-            if (file.isNotBlank()) {
-                audioUrl = amAssetUrl(item.id, file)
+        if (audioArr != null) {
+            for (i in 0 until audioArr.length()) {
+                val entry = audioArr.optJSONObject(i) ?: continue
+                val file = entry.optString("file", "")
+                if (file.isBlank()) continue
                 // src = titik mulai di dalam file musik; start = titik
                 // mulai di timeline video. Keduanya beda, jangan tertukar.
-                audioStartS = first?.optDouble("src", 0.0) ?: 0.0
-                audioTimelineStartS = first?.optDouble("start", 0.0) ?: 0.0
+                val keyframes = mutableListOf<FloatArray>()
+                val kfArr = entry.optJSONObject("keyframes")
+                    ?.optJSONArray("KFTypeVolume")
+                if (kfArr != null) {
+                    for (k in 0 until kfArr.length()) {
+                        val pair = kfArr.optJSONArray(k) ?: continue
+                        if (pair.length() >= 2) {
+                            keyframes += floatArrayOf(
+                                pair.optDouble(0, 0.0).toFloat(),
+                                pair.optDouble(1, 1.0).toFloat()
+                            )
+                        }
+                    }
+                }
+                audioTracks += AudioTrackSpec(
+                    url = amAssetUrl(item.id, file),
+                    startS = entry.optDouble("start", 0.0),
+                    durS = entry.optDouble("dur", 0.0),
+                    srcS = entry.optDouble("src", 0.0),
+                    volume = entry.optDouble("volume", 1.0).toFloat(),
+                    volumeKeyframes = keyframes
+                )
             }
-            extraAudio = audioArr.length() > 1
+            audioTracks.firstOrNull()?.let { first ->
+                audioUrl = first.url
+                audioStartS = first.srcS
+                audioTimelineStartS = first.startS
+            }
         }
 
         val shaderFiles = mutableMapOf<String, String>()
@@ -365,7 +413,6 @@ object TemplateJob {
         }
 
         val ctx = ParseCtx(slotAmKeys, textsById, shaderFiles)
-        if (extraAudio) ctx.features += "track musik tambahan"
         if (audioUrl == null) ctx.features += "musik template (tidak ditemukan)"
 
         val rootObj = scene.optJSONObject("root")
@@ -400,7 +447,8 @@ object TemplateJob {
             tracksFile = scene.optString("tracks", "").ifBlank { null },
             shaderFiles = shaderFiles,
             slotStartsUs = slotStarts,
-            liveTextFile = scene.optString("liveText", "").ifBlank { null }
+            liveTextFile = scene.optString("liveText", "").ifBlank { null },
+            audioTracks = audioTracks
         )
     }
 
@@ -511,9 +559,14 @@ object TemplateJob {
         if (!l.isNull("copies") && l.optJSONObject("copies") != null) {
             ctx.features += "penggandaan layer (copies)"
         }
+        val clipsArr = l.optJSONArray("clips")
+        if (clipsArr != null && clipsArr.length() > 0) {
+            ctx.features += "pemotongan layer (clips)"
+        }
         val prelude = parsePrelude(l.optJSONObject("prelude"))
         val layerSize = prelude["acLayerSize"]?.constValues
         val layerWidth = layerSize?.getOrNull(0) ?: 0f
+        val layerHeight = layerSize?.getOrNull(1) ?: 0f
         val opacity = parseParamValue("float", l.opt("opacity"))
         val content = l.optJSONObject("content")
 
@@ -532,13 +585,18 @@ object TemplateJob {
             strokeColor: Int = Color.TRANSPARENT,
             strokeSize: Float = 0f,
             embedScene: AmScene? = null,
-            textSpec: TextSpec? = null
+            textSpec: TextSpec? = null,
+            polyPoints: FloatArray? = null,
+            sdfFile: String? = null,
+            sdfBox: FloatArray? = null,
+            videoTimesMs: IntArray? = null
         ) = AmLayer(
             index = index, kind = kind,
             start = l.optInt("start", 0), stop = l.optInt("stop", 0),
             orderKey = LayerOrderKey(
                 pinnedLast = l.optBoolean("pinnedLast", false),
-                z = l.optInt("z", 0),
+                // z bisa float negatif besar; optInt memotongnya.
+                z = l.optDouble("z", 0.0).toFloat(),
                 index = index
             ),
             blending = blending, blendShaderKey = blendShaderKey,
@@ -548,7 +606,10 @@ object TemplateJob {
             mediaWidth = mediaWidth, mediaHeight = mediaHeight,
             mediaFill = mediaFill, fillColor = fillColor, gradient = gradient,
             strokeColor = strokeColor, strokeSize = strokeSize,
-            embedScene = embedScene, textSpec = textSpec
+            embedScene = embedScene, textSpec = textSpec,
+            layerHeight = layerHeight,
+            polyPoints = polyPoints, sdfFile = sdfFile, sdfBox = sdfBox,
+            videoTimesMs = videoTimesMs
         )
 
         when (kindName) {
@@ -607,7 +668,8 @@ object TemplateJob {
                         parts += TextPart(
                             tile, partRect,
                             mb = parseParamValue("vec4", p.opt("mb")),
-                            fc = parseParamValue("vec4", p.opt("fc"))
+                            fc = parseParamValue("vec4", p.opt("fc")),
+                            ma = parseParamValue("vec4", p.opt("ma"))
                         )
                     }
                 }
@@ -629,6 +691,14 @@ object TemplateJob {
                 )
             }
             "shape" -> Unit
+            "drawing" -> {
+                // Drawing kosong (hanya label) tidak menggambar apa pun.
+                if (content == null || content.optBoolean("empty", false)) {
+                    return null
+                }
+                ctx.features += "layer gambar bebas (drawing)"
+                return null
+            }
             else -> {
                 ctx.features += "layer jenis $kindName"
                 return null
@@ -641,6 +711,29 @@ object TemplateJob {
             ctx.features += "bentuk khusus ($shape)"
             return null
         }
+        var polyPoints: FloatArray? = null
+        var sdfFile: String? = null
+        var sdfBox: FloatArray? = null
+        if (shape == "poly") {
+            val pts = content.optJSONObject("poly")?.optJSONArray("points")
+            if (pts == null || pts.length() < 6) {
+                ctx.features += "bentuk khusus (poly)"
+                return null
+            }
+            polyPoints = FloatArray(pts.length()) { i ->
+                pts.optDouble(i, 0.0).toFloat()
+            }
+        } else if (shape == "sdf") {
+            val sdf = content.optJSONObject("sdf")
+            sdfFile = sdf?.optJSONArray("files")?.optString(0, "")
+                ?.ifBlank { null }
+            val boxArr = sdf?.optJSONArray("box")
+            if (sdfFile == null || boxArr == null || boxArr.length() < 4) {
+                ctx.features += "bentuk khusus (sdf)"
+                return null
+            }
+            sdfBox = FloatArray(4) { i -> boxArr.optDouble(i, 0.0).toFloat() }
+        }
 
         val fillName = content.optString("fill", "none")
         var fill = FillKind.NONE
@@ -651,6 +744,7 @@ object TemplateJob {
         var mediaFill = "fill"
         var fillColor = Color.TRANSPARENT
         var gradient: GradientSpec? = null
+        var videoTimesMs: IntArray? = null
 
         when (fillName) {
             "media" -> {
@@ -660,18 +754,32 @@ object TemplateJob {
                 mediaFill = content.optString("mediaFill", "fill")
                 val slotKey = media.optString("slotKey", "")
                 val file = media.optString("file", "")
+                val timesArr = media.optJSONArray("timesMs")
+                if (timesArr != null && timesArr.length() > 0) {
+                    videoTimesMs = IntArray(timesArr.length()) { i ->
+                        timesArr.optInt(i, 0)
+                    }
+                }
                 if (slotKey.isNotBlank()) {
                     slotIndex = ctx.slotAmKeys.indexOf(slotKey)
                     if (slotIndex < 0) slotIndex = parseSlotNumber(slotKey)
-                    if (slotIndex < 0) return null
-                    fill = FillKind.MEDIA_SLOT
-                    ctx.slotLayerFound = true
-                } else if (media.optString("kind", "image") == "image" && file.isNotBlank()) {
-                    assetFile = file
-                    fill = FillKind.MEDIA_ASSET
-                } else {
-                    ctx.features += "video bawaan template"
-                    return null
+                }
+                when {
+                    slotIndex >= 0 -> {
+                        // Slot foto user (termasuk slot yang aslinya video:
+                        // foto user menggantikannya).
+                        fill = FillKind.MEDIA_SLOT
+                        assetFile = file.ifBlank { null }
+                        ctx.slotLayerFound = true
+                    }
+                    file.isNotBlank() -> {
+                        // Media bawaan template, gambar maupun video.
+                        // slotKey yang tidak ada di daftar slot user
+                        // (mis. peta displacement video) masuk sini.
+                        assetFile = file
+                        fill = FillKind.MEDIA_ASSET
+                    }
+                    else -> return null
                 }
             }
             "color" -> {
@@ -717,7 +825,9 @@ object TemplateJob {
             fill = fill, slotIndex = slotIndex, assetFile = assetFile,
             mediaWidth = mediaWidth, mediaHeight = mediaHeight,
             mediaFill = mediaFill, fillColor = fillColor, gradient = gradient,
-            strokeColor = strokeColor, strokeSize = strokeSize
+            strokeColor = strokeColor, strokeSize = strokeSize,
+            polyPoints = polyPoints, sdfFile = sdfFile, sdfBox = sdfBox,
+            videoTimesMs = videoTimesMs
         )
     }
 
@@ -790,7 +900,10 @@ object TemplateJob {
         val out = linkedSetOf<String>()
         fun walk(s: AmScene) {
             for (layer in s.layers) {
-                layer.assetFile?.let { out += it }
+                if (layer.fill == FillKind.MEDIA_ASSET) {
+                    layer.assetFile?.let { out += it }
+                }
+                layer.sdfFile?.let { out += it }
                 layer.embedScene?.let { walk(it) }
             }
         }
@@ -871,7 +984,7 @@ object TemplateJob {
         "diff", "soft-overlay", "soft-light", "luminance", "color",
         "lighter-color", "add"
     )
-    private val KNOWN_SHAPES = setOf(".rect", ".roundrect", ".circle")
+    private val KNOWN_SHAPES = setOf(".rect", ".roundrect", ".circle", "poly", "sdf")
 
     private val PRELUDE_TYPES = mapOf(
         "acScreenSize" to "vec2",
@@ -890,6 +1003,7 @@ object TemplateJob {
         "acStartTime" to "float",
         "acEndTime" to "float",
         "acScreenToLayer" to "mat4",
-        "acLayerToScreen" to "mat4"
+        "acLayerToScreen" to "mat4",
+        "drawToLayer" to "mat4"
     )
 }

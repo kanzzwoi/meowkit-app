@@ -44,13 +44,21 @@ import kotlin.math.roundToInt
  * Shader yang gagal compile di HP dilewati aman (layer tetap tampil
  * tanpa efek itu) dan dicatat di [failedShaders], bukan crash/hitam.
  *
- * Konvensi tekstur internal: baris atas gambar ada di v=0. Vertex
- * shader membalik gl_Position.y supaya FBO menyimpan gambar dengan
- * konvensi itu, sama seperti bitmap yang diunggah GLUtils.
+ * Konvensi tekstur internal: BOTTOM-origin seperti shader efeknya
+ * (acScreenNorm y=0 di bawah, matriks acLayerToScreen/acScreenToLayer
+ * mentah dari job). Baris atas gambar ada di v=1. Isi layer digambar
+ * Canvas top-origin lalu dibalik vertikal saat masuk tekstur; hasil
+ * akhir dibalik lagi saat readback/blit ke encoder. Konvensi lama
+ * (top-origin + matriks mentah) membuat efek berbasis acLayerNorm
+ * (tile/wipe/wavewarp/flip/gradient) salah lipat pada layer miring:
+ * diagonal 28dtk template 295 bertepi keras dan split foto-3 lemah.
+ * Terbukti harness tools/fidelity: MAE 295 17,0 -> 6,6.
  */
 class GlEngine(
     private val shaderSources: Map<String, String>,
-    private val liveText: LiveTextData? = null
+    private val liveText: LiveTextData? = null,
+    // Frame video bawaan template: (file, waktuMs) -> bitmap.
+    private val videoFrameProvider: ((String, Int) -> Bitmap?)? = null
 ) {
 
     private var display: EGLDisplay = EGL14.EGL_NO_DISPLAY
@@ -337,9 +345,12 @@ class GlEngine(
                 val nx = affine.mapX(u, v)
                 val ny = affine.mapY(u, v)
                 positions[i * 2] = ((nx + od) / (1f + 2f * od)) * 2f - 1f
-                positions[i * 2 + 1] = 1f - ((ny + od) / (1f + 2f * od)) * 2f
+                // VS_QUAD membalik gl_Position.y; posisi di sini
+                // top-origin, jadi tandanya dibalik untuk pipeline
+                // bottom-origin. UV anak juga dibalik (v=1 di atas).
+                positions[i * 2 + 1] = ((ny + od) / (1f + 2f * od)) * 2f - 1f
                 uvs[i * 2] = crop[0] + u * (crop[2] - crop[0])
-                uvs[i * 2 + 1] = crop[1] + v * (crop[3] - crop[1])
+                uvs[i * 2 + 1] = crop[3] - v * (crop[3] - crop[1])
             }
             drawQuad(quadProgram, child, positions, uvs, 1f)
             GLES20.glDisable(GLES20.GL_BLEND)
@@ -351,7 +362,13 @@ class GlEngine(
         val bitmap = contentBitmap(backingW, backingH)
         val canvas = Canvas(bitmap)
         canvas.drawColor(android.graphics.Color.TRANSPARENT, android.graphics.PorterDuff.Mode.CLEAR)
+        // Gambar terbalik vertikal: tekstur bottom-origin (baris atas
+        // gambar di v=1), canvas tetap top-origin.
+        canvas.save()
+        canvas.translate(0f, backingH.toFloat())
+        canvas.scale(1f, -1f)
         drawLayerCanvas(canvas, layer, affine, od, backingW, backingH, photos, assetBitmaps, relFrame, tracks)
+        canvas.restore()
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, target.tex)
@@ -447,6 +464,25 @@ class GlEngine(
                     if (anim.rotationDeg != 0f) {
                         canvas.rotate(anim.rotationDeg, cx, cy)
                     }
+                    // parts.ma: affine potong [a,b,c,d] di sekitar pusat.
+                    val ma = part.ma?.at(relFrame, tracks)
+                    if (ma != null && ma.size >= 4 &&
+                        (ma[0] != 1f || ma[1] != 0f || ma[2] != 0f || ma[3] != 1f)
+                    ) {
+                        canvas.translate(cx, cy)
+                        canvas.concat(
+                            Matrix().apply {
+                                setValues(
+                                    floatArrayOf(
+                                        ma[0], ma[1], 0f,
+                                        ma[2], ma[3], 0f,
+                                        0f, 0f, 1f
+                                    )
+                                )
+                            }
+                        )
+                        canvas.translate(-cx, -cy)
+                    }
                     canvas.drawBitmap(
                         glyphBitmap, src,
                         RectF(
@@ -480,7 +516,8 @@ class GlEngine(
 
         when (layer.fill) {
             FillKind.MEDIA_SLOT, FillKind.MEDIA_ASSET -> {
-                val bitmap = bitmapForLayer(layer, photos, assetBitmaps) ?: return
+                val bitmap = bitmapForLayer(layer, photos, assetBitmaps, relFrame)
+                    ?: return
                 val bw = bitmap.width.toFloat()
                 val bh = bitmap.height.toFloat()
                 canvasMatrix.setValues(
@@ -542,6 +579,9 @@ class GlEngine(
                     }
                     canvas.drawPath(path, paint)
                     paint.shader = null
+                    if (layer.shape == "sdf") {
+                        drawSdfMask(canvas, layer, assetBitmaps)
+                    }
                 }
                 drawStrokeIfAny(canvas, layer, 1f)
                 canvas.restore()
@@ -629,10 +669,17 @@ class GlEngine(
     private fun bitmapForLayer(
         layer: AmLayer,
         photos: List<Bitmap>,
-        assetBitmaps: Map<String, Bitmap>
+        assetBitmaps: Map<String, Bitmap>,
+        relFrame: Int = 0
     ): Bitmap? {
         if (layer.fill == FillKind.MEDIA_ASSET) {
-            return layer.assetFile?.let { assetBitmaps[it] }
+            val file = layer.assetFile ?: return null
+            val times = layer.videoTimesMs
+            if (times != null && times.isNotEmpty() && videoFrameProvider != null) {
+                val ms = times[relFrame.coerceIn(0, times.lastIndex)]
+                videoFrameProvider.invoke(file, ms)?.let { return it }
+            }
+            return assetBitmaps[file]
         }
         val photo = photos.getOrNull(layer.slotIndex) ?: photos.lastOrNull() ?: return null
         if (layer.mediaFill == "stretch" || layer.mediaWidth <= 0 || layer.mediaHeight <= 0) {
@@ -654,6 +701,25 @@ class GlEngine(
     private fun shapePath(layer: AmLayer, w: Float, h: Float) {
         path.reset()
         when (layer.shape) {
+            "poly" -> {
+                // Titik piksel layer berpusat di 0, y ke atas ->
+                // fraksi layer top-origin.
+                val pts = layer.polyPoints
+                val lw = if (layer.layerWidth > 0f) layer.layerWidth else 1f
+                val lh = if (layer.layerHeight > 0f) layer.layerHeight else lw
+                if (pts != null && pts.size >= 6) {
+                    var i = 0
+                    while (i + 1 < pts.size) {
+                        val x = (pts[i] / lw + 0.5f) * w
+                        val y = (0.5f - pts[i + 1] / lh) * h
+                        if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                        i += 2
+                    }
+                    path.close()
+                } else {
+                    path.addRect(RectF(0f, 0f, w, h), Path.Direction.CW)
+                }
+            }
             ".circle" -> path.addOval(RectF(0f, 0f, w, h), Path.Direction.CW)
             ".roundrect" -> {
                 val radiusUnit = if (layer.layerWidth > 0f) {
@@ -667,6 +733,35 @@ class GlEngine(
             }
             else -> path.addRect(RectF(0f, 0f, w, h), Path.Direction.CW)
         }
+    }
+
+    /**
+     * Shape SDF: isi yang baru digambar dipotong alpha outline bawaan
+     * template (box = rect outline dalam piksel layer berpusat).
+     */
+    private fun drawSdfMask(
+        canvas: Canvas,
+        layer: AmLayer,
+        assetBitmaps: Map<String, Bitmap>
+    ) {
+        val outline = layer.sdfFile?.let { assetBitmaps[it] } ?: return
+        val box = layer.sdfBox ?: return
+        val lw = if (layer.layerWidth > 0f) layer.layerWidth else 1f
+        val lh = if (layer.layerHeight > 0f) layer.layerHeight else lw
+        val left = box[0] / lw + 0.5f
+        val right = (box[0] + box[2]) / lw + 0.5f
+        val top = 0.5f - (box[1] + box[3]) / lh
+        val bottom = 0.5f - box[1] / lh
+        paint.style = Paint.Style.FILL
+        paint.shader = null
+        paint.color = android.graphics.Color.WHITE
+        paint.xfermode = android.graphics.PorterDuffXfermode(
+            android.graphics.PorterDuff.Mode.DST_IN
+        )
+        canvas.drawBitmap(
+            outline, null, RectF(left, top, right, bottom), paint
+        )
+        paint.xfermode = null
     }
 
     private fun drawStrokeIfAny(canvas: Canvas, layer: AmLayer, localWidth: Float) {
@@ -850,12 +945,13 @@ class GlEngine(
             when (name) {
                 "acScreenSize", "acProjectSize", "acPreviewSize" ->
                     GLES20.glUniform2f(location, outWidth.toFloat(), outHeight.toFloat())
+                // Prelude piksel TIDAK diskalakan: shader memakainya
+                // relatif acPreviewSize/rasio, dan harness membuktikan
+                // nilai scene apa adanya lebih setia di output kecil.
                 "acLayerCenter", "acLayerSize", "acLayerPivot", "acVelocity" ->
-                    GLES20.glUniform2f(
-                        location, values[0] * pixelScale, values[1] * pixelScale
-                    )
+                    GLES20.glUniform2f(location, values[0], values[1])
                 "acScaleVelocity" ->
-                    GLES20.glUniform1f(location, values[0] * pixelScale)
+                    GLES20.glUniform1f(location, values[0])
                 else -> setUniform(location, value.type, values)
             }
         }
@@ -980,7 +1076,13 @@ class GlEngine(
         val cropped = acquire(outWidth, outHeight)
         bindTarget(cropped)
         GLES20.glDisable(GLES20.GL_BLEND)
-        drawBlit(blitProgram, comp, cropRect(od), 1f)
+        // Tekstur bottom-origin; readPixels baris pertama = bawah FBO.
+        // Balik UV supaya baris pertama = atas gambar untuk bitmap.
+        val crop = cropRect(od)
+        drawBlit(
+            blitProgram, comp,
+            floatArrayOf(crop[0], crop[3], crop[2], crop[1]), 1f
+        )
         val buffer = ByteBuffer.allocateDirect(outWidth * outHeight * 4)
             .order(ByteOrder.nativeOrder())
         GLES20.glReadPixels(
@@ -1000,7 +1102,16 @@ class GlEngine(
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, target.tex)
-        GLUtils.texSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, bitmap)
+        // Tekstur bottom-origin: unggah bitmap terbalik vertikal.
+        val flipped = Bitmap.createBitmap(
+            bitmap, 0, 0, bitmap.width, bitmap.height,
+            Matrix().apply { postScale(1f, -1f) }, false
+        )
+        try {
+            GLUtils.texSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, flipped)
+        } finally {
+            if (flipped !== bitmap) flipped.recycle()
+        }
         return target
     }
 
@@ -1099,9 +1210,33 @@ class GlEngine(
             programs[shaderKey] = prog
             prog
         } catch (e: Exception) {
-            failedShaders += shaderKey
-            null
+            // Sebagian driver menolak overload helper int max/abs/min/
+            // clamp di prelude shader; built-in GLSL menutup panggilan
+            // itu dengan semantik sama. Coba sekali tanpa helper itu
+            // sebelum menyerah (efek hilang diam-diam itu bug user).
+            try {
+                val prog = buildProgram(VS_FULL, sanitizeShader(source))
+                programs[shaderKey] = prog
+                prog
+            } catch (e2: Exception) {
+                failedShaders += shaderKey
+                null
+            }
         }
+    }
+
+    /** Hapus definisi helper int yang bentrok dengan built-in GLSL. */
+    private fun sanitizeShader(source: String): String {
+        var out = source
+        for (name in listOf("max", "min", "abs", "clamp")) {
+            out = out.replace(
+                Regex(
+                    "(?m)^\\s*int\\s+$name\\s*\\([^)]*\\)\\s*\\{[^}]*\\}\\s*$"
+                ),
+                ""
+            )
+        }
+        return out
     }
 
     private fun buildProgram(vertexSource: String, fragmentSource: String): Int {
@@ -1146,20 +1281,23 @@ class GlEngine(
         )
         private val IDENTITY_UV = floatArrayOf(0f, 0f, 1f, 1f)
 
-        /** Parameter efek yang satuannya piksel scene, diskalakan ke output. */
-        private val PIXEL_PARAMS = setOf(
-            "sigma", "sdx", "sdy", "offset", "offset1", "offset2",
-            "offset3", "offset4", "lightDir", "thickness"
-        )
+        /**
+         * Parameter efek yang benar-benar piksel scene (blur shadow),
+         * diskalakan ke output. Yang lain ternormalisasi di shader:
+         * offset1-4 dibagi 500, offs/1000, thickness/10, lightDir/2,
+         * offset exposure adalah brightness. Menskalakan yang
+         * ternormalisasi menggeser geometri gradien/wipe di 540p.
+         */
+        private val PIXEL_PARAMS = setOf("sigma", "sdx", "sdy")
 
-        // v_uv: (0,0) kiri-atas gambar, (1,1) kanan-bawah.
-        // gl_Position.y dibalik supaya FBO menyimpan baris atas di v=0.
+        // v_uv bottom-origin: (0,0) kiri-bawah, (1,1) kanan-atas,
+        // sama seperti acScreenNorm yang diasumsikan shader efek.
         private const val VS_FULL = """
             attribute vec2 aPosition;
             varying vec2 v_uv;
             void main() {
-                gl_Position = vec4(aPosition.x, -aPosition.y, 0.0, 1.0);
-                v_uv = vec2(aPosition.x * 0.5 + 0.5, 0.5 - aPosition.y * 0.5);
+                gl_Position = vec4(aPosition, 0.0, 1.0);
+                v_uv = vec2(aPosition.x * 0.5 + 0.5, aPosition.y * 0.5 + 0.5);
             }
         """
         private const val VS_QUAD = """
@@ -1171,14 +1309,14 @@ class GlEngine(
                 v_uv = aUv;
             }
         """
-        // Untuk surface encoder: atas layar adalah gl_Position.y = +1,
-        // tekstur comp menyimpan baris atas di v = 0.
+        // Untuk surface encoder: atas layar gl_Position.y = +1 dan
+        // tekstur comp menyimpan baris atas di v = 1 (bottom-origin).
         private const val VS_SCREEN = """
             attribute vec2 aPosition;
             varying vec2 v_uv;
             void main() {
                 gl_Position = vec4(aPosition, 0.0, 1.0);
-                v_uv = vec2(aPosition.x * 0.5 + 0.5, 0.5 - aPosition.y * 0.5);
+                v_uv = vec2(aPosition.x * 0.5 + 0.5, aPosition.y * 0.5 + 0.5);
             }
         """
         private const val FS_BLIT = """
