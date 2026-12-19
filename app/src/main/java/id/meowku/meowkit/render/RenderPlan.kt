@@ -379,20 +379,27 @@ fun exportFrameCount(durationUs: Long, fps: Int): Int {
 }
 
 /**
- * Autoplay katalog hemat (v0.5): cover diam secara default. Preview hanya
- * boleh jalan bila user sudah berhenti scroll/berdiam >= [idleMs] dan
- * katalog aktif. Yang diputar hanya kartu paling terlihat, maks [maxPlayers].
+ * Autoplay katalog hemat: cover diam secara default. Preview hanya boleh
+ * jalan bila user sudah berhenti scroll/berdiam >= [requiredIdleMs] dan
+ * katalog aktif. Yang diputar kartu di TENGAH area terlihat (bukan paling
+ * atas), maks [maxPlayers] pemutar bersamaan.
  */
 fun catalogAutoplayKeys(
     visibleKeys: List<String>,
     isScrolling: Boolean,
     idleMs: Long,
     isActive: Boolean,
-    maxPlayers: Int = 3,
-    requiredIdleMs: Long = 3_000L
+    maxPlayers: Int = 2,
+    requiredIdleMs: Long = 2_000L
 ): Set<String> {
     if (!isActive || isScrolling || idleMs < requiredIdleMs) return emptySet()
-    return visibleKeys.distinct().take(max(0, maxPlayers)).toSet()
+    val keys = visibleKeys.distinct()
+    if (keys.isEmpty() || maxPlayers <= 0) return emptySet()
+    // Ambil jendela [maxPlayers] kartu yang berpusat di tengah daftar
+    // terlihat, supaya yang bergerak yang sedang dilihat user.
+    val center = keys.size / 2
+    val start = (center - maxPlayers / 2).coerceIn(0, max(0, keys.size - maxPlayers))
+    return keys.subList(start, min(keys.size, start + maxPlayers)).toSet()
 }
 
 /** Header katalog ringkas saat user sudah scroll melewati ambang. */

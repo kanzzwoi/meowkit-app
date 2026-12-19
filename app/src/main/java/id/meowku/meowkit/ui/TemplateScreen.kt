@@ -143,9 +143,9 @@ fun TemplateScreen(state: CatalogState, isActive: Boolean = true, onOpenTemplate
             }
         }
     }
-    // Autoplay hemat v0.5: cover diam secara default. Preview baru jalan
-    // setelah user berhenti scroll dan berdiam >3 detik, hanya kartu yang
-    // masuk radius terlihat (maks 3), dan berhenti begitu user scroll lagi.
+    // Autoplay hemat: cover diam secara default. Preview baru jalan
+    // setelah user berhenti scroll dan berdiam >2 detik, hanya 2 kartu
+    // di tengah area terlihat, dan berhenti begitu user scroll lagi.
     val scrolling by remember {
         derivedStateOf { state.gridState.isScrollInProgress }
     }
@@ -157,7 +157,7 @@ fun TemplateScreen(state: CatalogState, isActive: Boolean = true, onOpenTemplate
             while (true) {
                 delay(250)
                 idleMs = System.currentTimeMillis() - start
-                if (idleMs >= 3_000L) break
+                if (idleMs >= 2_000L) break
             }
         }
     }
@@ -172,7 +172,7 @@ fun TemplateScreen(state: CatalogState, isActive: Boolean = true, onOpenTemplate
         isScrolling = scrolling,
         idleMs = idleMs,
         isActive = isActive,
-        maxPlayers = 3
+        maxPlayers = 2
     )
     val headerCollapsed by remember {
         derivedStateOf {

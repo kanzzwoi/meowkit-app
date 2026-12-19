@@ -267,9 +267,18 @@ class RenderPlanTest {
         assertTrue(catalogAutoplayKeys(visible, false, 1_000, true).isEmpty())
         assertTrue(catalogAutoplayKeys(visible, true, 10_000, true).isEmpty())
         assertTrue(catalogAutoplayKeys(visible, false, 10_000, false).isEmpty())
-        // Berdiam >3 detik: maks 3 kartu teratas yang terlihat.
-        assertEquals(setOf("a", "b", "c"), catalogAutoplayKeys(visible, false, 3_001, true))
-        assertEquals(setOf("a", "b"), catalogAutoplayKeys(visible, false, 5_000, true, maxPlayers = 2))
+        // Berdiam >2 detik: maks 2 kartu di TENGAH area terlihat,
+        // bukan yang paling atas.
+        assertEquals(setOf("b", "c"), catalogAutoplayKeys(visible, false, 2_001, true))
+        assertEquals(
+            setOf("b", "c", "d"),
+            catalogAutoplayKeys(visible, false, 5_000, true, maxPlayers = 3)
+        )
+        // Daftar terlihat pendek: semua yang ada, tanpa keluar batas.
+        assertEquals(
+            setOf("a"),
+            catalogAutoplayKeys(listOf("a"), false, 5_000, true)
+        )
     }
 
     @Test

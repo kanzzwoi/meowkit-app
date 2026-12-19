@@ -48,6 +48,8 @@ sealed interface RenderPlan {
     val unsupported: List<String>
     val supportedEffects: List<String>
     val audioTracks: List<AudioTrackSpec> get() = emptyList()
+    /** URL foto bawaan per slot (sama seperti preview), null bila tidak ada. */
+    val defaultSlotPhotoUrls: List<String?> get() = emptyList()
 }
 
 class AmPlan(
@@ -68,7 +70,8 @@ class AmPlan(
     val shaderFiles: Map<String, String>,
     val slotStartsUs: List<Long>,
     val liveTextFile: String? = null,
-    override val audioTracks: List<AudioTrackSpec> = emptyList()
+    override val audioTracks: List<AudioTrackSpec> = emptyList(),
+    override val defaultSlotPhotoUrls: List<String?> = emptyList()
 ) : RenderPlan {
     override val modeLabel: String = "Mode layer + efek template"
     override val modeDescription: String =
@@ -86,7 +89,8 @@ class SimplePlan(
     override val audioTimelineStartS: Double = 0.0,
     override val unsupported: List<String>,
     val slotStartsUs: List<Long>,
-    val reason: String
+    val reason: String,
+    override val defaultSlotPhotoUrls: List<String?> = emptyList()
 ) : RenderPlan {
     override val supportedEffects: List<String> = emptyList()
     override val modeLabel: String = "Mode sederhana"
@@ -265,20 +269,28 @@ object TemplateJob {
         val slots = root.optJSONArray("slots")
         val slotStarts = mutableListOf<Long>()
         val slotAmKeys = mutableListOf<String>()
+        val defaultPhotoUrls = mutableListOf<String?>()
         if (slots != null) {
             for (i in 0 until slots.length()) {
                 val s = slots.optJSONObject(i) ?: continue
                 slotStarts += s.optLong("start_us", 0L)
-                slotAmKeys += s.optString("am_key", "")
+                val amKey = s.optString("am_key", "")
+                slotAmKeys += amKey
+                // Foto bawaan slot = foto yang tampil di preview template.
+                defaultPhotoUrls += if (amKey.isNotBlank()) {
+                    amAssetUrl(item.id, amKey)
+                } else {
+                    null
+                }
             }
         }
         val slotCount = maxOf(item.slots, slotStarts.size).coerceAtLeast(1)
         val engine = root.optString("engine")
         val scene = root.optJSONObject("scene")
         return if (engine == "am" && scene != null) {
-            parseAm(item, root, scene, slotStarts, slotAmKeys, slotCount)
+            parseAm(item, root, scene, slotStarts, slotAmKeys, slotCount, defaultPhotoUrls)
         } else {
-            parseSimple(item, root, slotStarts, slotCount)
+            parseSimple(item, root, slotStarts, slotCount, defaultPhotoUrls)
         }
     }
 
@@ -286,7 +298,8 @@ object TemplateJob {
         item: TemplateItem,
         root: JSONObject,
         slotStarts: List<Long>,
-        slotCount: Int
+        slotCount: Int,
+        defaultPhotoUrls: List<String?> = emptyList()
     ): RenderPlan {
         val meta = root.optJSONObject("meta")
         val draft = root.optJSONObject("draft")
@@ -318,7 +331,8 @@ object TemplateJob {
             unsupported = unsupported,
             slotStartsUs = slotStarts,
             reason = "Template CapCut dirender dengan mode ini karena mesin " +
-                "render CapCut tidak bisa ditiru persis di aplikasi ini."
+                "render CapCut tidak bisa ditiru persis di aplikasi ini.",
+            defaultSlotPhotoUrls = defaultPhotoUrls
         )
     }
 
@@ -339,7 +353,8 @@ object TemplateJob {
         scene: JSONObject,
         slotStarts: List<Long>,
         slotAmKeys: List<String>,
-        slotCount: Int
+        slotCount: Int,
+        defaultPhotoUrls: List<String?> = emptyList()
     ): RenderPlan {
         val width = scene.optInt("width", 720).coerceAtLeast(2)
         val height = scene.optInt("height", 1280).coerceAtLeast(2)
@@ -432,7 +447,8 @@ object TemplateJob {
                 slotCount = slotCount, audioUrl = audioUrl, audioStartS = audioStartS,
                 audioTimelineStartS = audioTimelineStartS,
                 unsupported = unsupported, slotStartsUs = slotStarts,
-                reason = "Layer foto template ini tidak terbaca, jadi dipakai mode sederhana."
+                reason = "Layer foto template ini tidak terbaca, jadi dipakai mode sederhana.",
+                defaultSlotPhotoUrls = defaultPhotoUrls
             )
         }
         return AmPlan(
@@ -448,7 +464,8 @@ object TemplateJob {
             shaderFiles = shaderFiles,
             slotStartsUs = slotStarts,
             liveTextFile = scene.optString("liveText", "").ifBlank { null },
-            audioTracks = audioTracks
+            audioTracks = audioTracks,
+            defaultSlotPhotoUrls = defaultPhotoUrls
         )
     }
 

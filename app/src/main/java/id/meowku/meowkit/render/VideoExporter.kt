@@ -108,7 +108,7 @@ object VideoExporter {
             // preview editor, jadi hasil export sama dengan preview.
             withContext(session.dispatcher) {
                 encodeVideo(session, outW, outH, durationUs, settings, videoTemp) { percent ->
-                    onProgress(8 + percent * 77 / 100, "Merender video… $percent%")
+                    onProgress(8 + percent * 77 / 100, "Merender video…")
                 }
             }
             notes += session.runtimeNotes()
@@ -117,8 +117,10 @@ object VideoExporter {
             val audioIncluded = muxFinal(
                 videoTemp, audioTrackFiles, finalTemp, durationUs
             ) { notes += it }
-            // Bukti akhir: file final benar-benar punya trek audio.
-            val verifiedAudio = audioIncluded && hasAudioTrack(finalTemp)
+            // Bukti akhir: file final benar-benar punya trek audio DAN
+            // isinya tidak bisu (trek ada tapi sampel nol = lagu hilang).
+            val verifiedAudio = audioIncluded && hasAudioTrack(finalTemp) &&
+                audioPeakLevel(finalTemp, durationUs) > 0.001f
             if (audioIncluded && !verifiedAudio) {
                 notes += "Musik gagal masuk ke file hasil, video tanpa suara."
             }
@@ -264,8 +266,14 @@ object VideoExporter {
         val transcoded = File(outFile.parentFile, "audio-aac-${System.currentTimeMillis()}.m4a")
         try {
             val mixed = mixAudioTracks(audioTracks, durationUs)
+            // Campuran bisu (decode gagal di HP ini) tidak boleh lolos
+            // sebagai "musik ikut": paksa jalur fallback di bawah.
+            check(pcmPeak(mixed) > 0.001f) { "Campuran musik bisu" }
             encodePcmToAac(mixed, transcoded)
             copyInterleaved(videoFile, transcoded, outFile, durationUs, 0L, 0L)
+            check(audioPeakLevel(outFile, durationUs) > 0.001f) {
+                "Hasil gabungan musik bisu"
+            }
             return true
         } catch (e: CancellationException) {
             throw e
@@ -283,11 +291,16 @@ object VideoExporter {
             val timelineUs = (spec.startS * 1_000_000).toLong().coerceAtLeast(0L)
             transcodeAudioToAac(file, fallback, durationUs, startUs)
             copyInterleaved(videoFile, fallback, outFile, durationUs, 0L, timelineUs)
+            check(audioPeakLevel(outFile, durationUs) > 0.001f) {
+                "Hasil transcode musik bisu"
+            }
             return true
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             outFile.delete()
+            onNote("Musik template tidak bisa digabungkan di HP ini, " +
+                "video diexport tanpa suara.")
         } finally {
             fallback.delete()
         }
@@ -385,16 +398,20 @@ object VideoExporter {
                 }
             }
             val mime = formatIn.getString(MediaFormat.KEY_MIME) ?: return null
-            val inRate = if (formatIn.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+            var inRate = if (formatIn.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                 formatIn.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             } else {
                 mixSampleRate
             }
-            val inChannels = if (formatIn.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+            var inChannels = if (formatIn.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
                 formatIn.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 2)
             } else {
                 2
             }
+            // Sebagian decoder HP mengeluarkan PCM float, bukan 16-bit.
+            var pcmFloat = formatIn.containsKey(MediaFormat.KEY_PCM_ENCODING) &&
+                formatIn.getInteger(MediaFormat.KEY_PCM_ENCODING) ==
+                android.media.AudioFormat.ENCODING_PCM_FLOAT
             val decoderLocal = MediaCodec.createDecoderByType(mime)
             decoder = decoderLocal
             decoderLocal.configure(formatIn, null, null, 0)
@@ -413,7 +430,14 @@ object VideoExporter {
                     val inIndex = decoderLocal.dequeueInputBuffer(10_000)
                     if (inIndex >= 0) {
                         val inBuffer = decoderLocal.getInputBuffer(inIndex)
-                        val pts = extractor.sampleTime
+                        var pts = extractor.sampleTime
+                        // Sample sebelum titik mulai (hasil seek sync)
+                        // dilewati, BUKAN dianggap akhir file: menganggapnya
+                        // EOS membuat campuran bisu tanpa error.
+                        while (pts in 0 until srcUs) {
+                            if (!extractor.advance()) break
+                            pts = extractor.sampleTime
+                        }
                         val size = if (inBuffer != null && pts >= srcUs &&
                             pts < srcUs + durUs
                         ) {
@@ -436,14 +460,30 @@ object VideoExporter {
                     }
                 }
                 val outIndex = decoderLocal.dequeueOutputBuffer(info, 10_000)
-                if (outIndex >= 0) {
+                if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    val outFormat = decoderLocal.outputFormat
+                    if (outFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                        inRate = outFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                    }
+                    if (outFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                        inChannels = outFormat.getInteger(
+                            MediaFormat.KEY_CHANNEL_COUNT
+                        ).coerceIn(1, 2)
+                    }
+                    if (outFormat.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                        pcmFloat = outFormat.getInteger(
+                            MediaFormat.KEY_PCM_ENCODING
+                        ) == android.media.AudioFormat.ENCODING_PCM_FLOAT
+                    }
+                } else if (outIndex >= 0) {
                     val pcm = decoderLocal.getOutputBuffer(outIndex)
                     val isEos = info.flags and
                         MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
                     if (pcm != null && info.size > 0) {
                         pcm.position(info.offset)
                         pcm.limit(info.offset + info.size)
-                        val bytesPerFrame = 2 * inChannels
+                        val bytesPerSample = if (pcmFloat) 4 else 2
+                        val bytesPerFrame = bytesPerSample * inChannels
                         val framesIn = info.size / bytesPerFrame
                         val startOut = (info.presentationTimeUs *
                             mixSampleRate / 1_000_000L)
@@ -452,9 +492,17 @@ object VideoExporter {
                             val outFrame = startOut + pos.toLong()
                             if (outFrame < 0 || outFrame >= outFrames) continue
                             val base = info.offset + f * bytesPerFrame
-                            val left = pcm.getShort(base) / 32768f
+                            val left = if (pcmFloat) {
+                                pcm.getFloat(base)
+                            } else {
+                                pcm.getShort(base) / 32768f
+                            }
                             val right = if (inChannels > 1) {
-                                pcm.getShort(base + 2) / 32768f
+                                if (pcmFloat) {
+                                    pcm.getFloat(base + bytesPerSample)
+                                } else {
+                                    pcm.getShort(base + bytesPerSample) / 32768f
+                                }
                             } else {
                                 left
                             }
@@ -470,7 +518,9 @@ object VideoExporter {
                     if (isEos) decoderEos = true
                 }
             }
-            return out
+            // Tidak ada frame tertulis = decode gagal, bukan musik bisu
+            // yang sah. Null memicu jalur fallback pemanggil.
+            return if (writtenFrames > 0) out else null
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -936,6 +986,25 @@ object VideoExporter {
             extractor.release()
         }
         return false
+    }
+
+    /** Level puncak PCM float [-1,1]; 0 = bisu total. */
+    private fun pcmPeak(pcm: FloatArray): Float {
+        var peak = 0f
+        for (v in pcm) {
+            val a = kotlin.math.abs(v)
+            if (a > peak) peak = a
+        }
+        return peak
+    }
+
+    /**
+     * Level puncak trek audio di file MP4/M4A hasil, di-decode ulang.
+     * 0 bila tidak ada trek / bisu / gagal decode.
+     */
+    private suspend fun audioPeakLevel(file: File, durationUs: Long): Float {
+        val pcm = decodeAudioSegment(file, 0L, durationUs) ?: return 0f
+        return pcmPeak(pcm)
     }
 
     // ------------------------------------------------------------------ simpan

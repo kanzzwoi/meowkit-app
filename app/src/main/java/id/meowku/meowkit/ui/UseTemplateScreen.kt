@@ -62,6 +62,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import coil.compose.AsyncImage
 import id.meowku.meowkit.data.TemplateItem
@@ -79,7 +80,9 @@ import id.meowku.meowkit.render.formatTimeLabel
 import id.meowku.meowkit.render.outputSizeFor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 
 /**
@@ -109,6 +112,8 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
     var positionUs by remember(item.id) { mutableLongStateOf(0L) }
     var scrubbing by remember(item.id) { mutableStateOf(false) }
     var pendingSlot by remember(item.id) { mutableIntStateOf(-1) }
+    // Slot yang masih berisi foto bawaan template (belum diganti user).
+    var defaultSlots by remember(item.id) { mutableStateOf<Set<Int>>(emptySet()) }
     var slotMenu by remember(item.id) { mutableIntStateOf(-1) }
     var cropSlot by remember(item.id) { mutableIntStateOf(-1) }
     var exporting by remember(item.id) { mutableStateOf(false) }
@@ -130,18 +135,77 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
     val canExport = allFilled && session != null && !preparing && !exporting
 
     val musicPlayer = remember(item.id) {
-        ExoPlayer.Builder(context).build().apply {
+        // Buffer besar: musik editor tidak patah-patah berebut jaringan
+        // dengan render preview di HP kentang.
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(15_000, 60_000, 2_500, 5_000)
+            .build()
+        ExoPlayer.Builder(context).setLoadControl(loadControl).build().apply {
             repeatMode = ExoPlayer.REPEAT_MODE_OFF
         }
     }
     DisposableEffect(musicPlayer) { onDispose { musicPlayer.release() } }
+    fun syncMusic(posUs: Long, forceSeek: Boolean = false) {
+        val currentPlan = plan ?: return
+        if (currentPlan.audioUrl == null) return
+        val timelineStartMs = (currentPlan.audioTimelineStartS * 1000).toLong()
+        val posMs = posUs / 1000
+        val targetMs = (currentPlan.audioStartS * 1000).toLong() +
+            (posMs - timelineStartMs).coerceAtLeast(0L)
+        try {
+            // Koreksi drift jangan memotong bunyi: seek hanya bila
+            // meleset jauh dan player tidak sedang buffering. Seek
+            // berulang saat buffering = lagu patah-patah/hilang.
+            val buffering = musicPlayer.playbackState ==
+                androidx.media3.common.Player.STATE_BUFFERING
+            if (forceSeek ||
+                (!buffering &&
+                    kotlin.math.abs(musicPlayer.currentPosition - targetMs) > 750)
+            ) {
+                musicPlayer.seekTo(targetMs)
+            }
+            // Musik hanya bunyi di jendela timeline-nya dan berhenti di akhir.
+            if (playing && !ended && !scrubbing && !exporting && posMs >= timelineStartMs) {
+                musicPlayer.play()
+            } else {
+                musicPlayer.pause()
+            }
+        } catch (e: Exception) {
+            // Sinkron musik usaha terbaik.
+        }
+    }
+
+    var loadedAudioUrl by remember(item.id) { mutableStateOf<String?>(null) }
     LaunchedEffect(plan?.audioUrl) {
-        val url = plan?.audioUrl
-        if (url != null) {
+        val url = plan?.audioUrl ?: return@LaunchedEffect
+        if (url == loadedAudioUrl) return@LaunchedEffect
+        try {
+            // Unduh musik sekali ke cache lalu putar dari file lokal:
+            // streaming sambil render GL bikin lagu patah-patah/hilang.
+            val cacheFile = withContext(Dispatchers.IO) {
+                val dir = java.io.File(context.cacheDir, "template-audio")
+                    .apply { mkdirs() }
+                val file = java.io.File(dir, "${item.id}.bin")
+                if (!file.exists() || file.length() == 0L) {
+                    val bytes = id.meowku.meowkit.render.TemplateJob
+                        .downloadBytes(url)
+                    file.writeBytes(bytes)
+                }
+                file
+            }
+            musicPlayer.setMediaItem(MediaItem.fromUri(Uri.fromFile(cacheFile)))
+            musicPlayer.prepare()
+            loadedAudioUrl = url
+            syncMusic(positionUs, forceSeek = true)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Cache gagal: jatuh ke streaming langsung.
             try {
                 musicPlayer.setMediaItem(MediaItem.fromUri(url))
                 musicPlayer.prepare()
-            } catch (e: Exception) {
+                loadedAudioUrl = url
+            } catch (e2: Exception) {
                 // Musik preview gagal bukan alasan editor berhenti.
             }
         }
@@ -149,6 +213,42 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
     LaunchedEffect(muted) { musicPlayer.volume = if (muted) 0f else 1f }
 
     LaunchedEffect(item.id) { plan = renderer.loadPlan(item) }
+    // Slot awal terisi foto bawaan template, sama seperti preview
+    // (templateviral begitu): user tinggal ganti/crop yang mau diubah.
+    LaunchedEffect(plan) {
+        val currentPlan = plan ?: return@LaunchedEffect
+        val defaults = currentPlan.defaultSlotPhotoUrls
+        if (defaults.isEmpty()) return@LaunchedEffect
+        if (photos.any { it != null }) return@LaunchedEffect
+        val filled = withContext(Dispatchers.IO) {
+            val dir = java.io.File(context.cacheDir, "default-slots")
+                .apply { mkdirs() }
+            defaults.mapIndexed { index, url ->
+                if (url == null) {
+                    null
+                } else {
+                    try {
+                        val file = java.io.File(dir, "${item.id}-$index.jpg")
+                        if (!file.exists() || file.length() == 0L) {
+                            file.writeBytes(
+                                id.meowku.meowkit.render.TemplateJob
+                                    .downloadBytes(url)
+                            )
+                        }
+                        Uri.fromFile(file)
+                    } catch (e: Exception) {
+                        null
+                    }
+                }
+            }
+        }
+        if (photos.none { it != null } && filled.any { it != null }) {
+            val size = maxOf(slotCount, filled.size)
+            photos = List(size) { filled.getOrNull(it) }
+            defaultSlots = filled.indices
+                .filter { filled[it] != null }.toSet()
+        }
+    }
     LaunchedEffect(slotCount) {
         if (photos.size != slotCount) photos = List(slotCount) { photos.getOrNull(it) }
     }
@@ -179,28 +279,6 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
                 kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Default)
                     .launch { s.release() }
             }
-        }
-    }
-
-    fun syncMusic(posUs: Long, forceSeek: Boolean = false) {
-        val currentPlan = plan ?: return
-        if (currentPlan.audioUrl == null) return
-        val timelineStartMs = (currentPlan.audioTimelineStartS * 1000).toLong()
-        val posMs = posUs / 1000
-        val targetMs = (currentPlan.audioStartS * 1000).toLong() +
-            (posMs - timelineStartMs).coerceAtLeast(0L)
-        try {
-            if (forceSeek || kotlin.math.abs(musicPlayer.currentPosition - targetMs) > 250) {
-                musicPlayer.seekTo(targetMs)
-            }
-            // Musik hanya bunyi di jendela timeline-nya dan berhenti di akhir.
-            if (playing && !ended && !scrubbing && !exporting && posMs >= timelineStartMs) {
-                musicPlayer.play()
-            } else {
-                musicPlayer.pause()
-            }
-        } catch (e: Exception) {
-            // Sinkron musik usaha terbaik.
         }
     }
 
@@ -244,11 +322,19 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
             }
             // Jaga sinkron musik selama jalan (drift >250ms dikoreksi).
             val nowMs = System.currentTimeMillis()
-            if (nowMs - lastSyncMs >= 500) {
+            if (nowMs - lastSyncMs >= 1_000) {
                 lastSyncMs = nowMs
                 syncMusic(state.positionUs)
             }
         }
+    }
+
+    // Setelah ganti/crop/hapus foto, sesi render dibangun ulang dan
+    // musik bisa tertinggal pause/hilang: sinkronkan ulang eksplisit
+    // begitu foto berubah, tanpa workaround matikan-nyalakan suara.
+    LaunchedEffect(photos) {
+        delay(350)
+        syncMusic(positionUs, forceSeek = true)
     }
 
     val singlePicker = rememberLauncherForActivityResult(
@@ -257,6 +343,7 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
         val slot = pendingSlot
         if (uri != null && slot in photos.indices) {
             photos = photos.toMutableList().also { it[slot] = uri }
+            defaultSlots = defaultSlots - slot
         }
         pendingSlot = -1
     }
@@ -469,7 +556,8 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
                 SlotStripBox(
                     index = index,
                     uri = photos.getOrNull(index),
-                    enabled = !exporting
+                    enabled = !exporting,
+                    isDefault = index in defaultSlots
                 ) {
                     if (photos.getOrNull(index) == null) pickPhoto(index) else slotMenu = index
                 }
@@ -485,6 +573,8 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
                 error != null -> error!!
                 plan == null -> "Membaca info template…"
                 !allFilled -> "Ketuk kotak untuk isi foto · $filledCount dari $slotCount terisi"
+                defaultSlots.isNotEmpty() ->
+                    "Foto bawaan template · ketuk kotak untuk ganti/crop"
                 preparing || session == null -> "Menyiapkan efek template…"
                 plan?.audioUrl == null -> "Siap export · template tanpa musik"
                 else -> "Siap export · musik template ikut"
@@ -798,6 +888,7 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
                 Row {
                     TextButton(onClick = {
                         photos = photos.toMutableList().also { it[index] = null }
+                        defaultSlots = defaultSlots - index
                         slotMenu = -1
                     }) { Text("Hapus", color = Mk.Danger) }
                     TextButton(onClick = { slotMenu = -1 }) {
@@ -818,6 +909,7 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
             onDismiss = { cropSlot = -1 },
             onCropped = { croppedUri ->
                 photos = photos.toMutableList().also { it[cropIndex] = croppedUri }
+                defaultSlots = defaultSlots - cropIndex
                 cropSlot = -1
             }
         )
@@ -867,6 +959,7 @@ private fun SlotStripBox(
     index: Int,
     uri: Uri?,
     enabled: Boolean,
+    isDefault: Boolean = false,
     onClick: () -> Unit
 ) {
     Box(
@@ -898,6 +991,21 @@ private fun SlotStripBox(
                 .padding(horizontal = 6.dp, vertical = 1.dp)
         ) {
             Text("${index + 1}", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Mk.Accent)
+        }
+        if (isDefault) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(5.dp)
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(Mk.Ink)
+                    .padding(horizontal = 5.dp, vertical = 1.dp)
+            ) {
+                Text(
+                    "Bawaan", fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold, color = Mk.Accent
+                )
+            }
         }
         Box(
             modifier = Modifier
