@@ -9,7 +9,10 @@ import id.meowku.meowkit.data.TemplateItem
  *
  * - Alight Motion: scene dirender native termasuk efek shader aslinya
  *   (.frag diunduh runtime), grup bersarang, dan teks gambar ulang.
- * - CapCut / fallback: mode sederhana mengikuti timing slot.
+ * - CapCut: [CapCutPlan] renderer pendekatan native dari draft
+ *   (keyframe/layer/overlay/efek dominan/musik segmen), bukan mesin
+ *   CapCut; yang tidak ditiru dilabeli di plan.
+ * - Fallback: mode sederhana mengikuti timing slot.
  * Preview editor dan export MP4 memakai [RenderSession] yang sama.
  */
 interface TemplateRenderer {
