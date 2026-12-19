@@ -82,11 +82,20 @@ object VideoExporter {
             }
             if (specs.isNotEmpty()) {
                 onProgress(5, "Mengunduh musik template…")
+                // Banyak segmen audio berbagi file yang sama (beat):
+                // unduh sekali per URL, bukan per segmen.
+                val downloadedByUrl = mutableMapOf<String, File>()
                 for ((index, spec) in specs.withIndex()) {
                     try {
+                        val existing = downloadedByUrl[spec.url]
+                        if (existing != null) {
+                            audioTrackFiles += spec to existing
+                            continue
+                        }
                         val bytes = TemplateJob.downloadBytes(spec.url)
                         val file = File(cacheDir, "audio-$stamp-$index.bin")
                         file.writeBytes(bytes)
+                        downloadedByUrl[spec.url] = file
                         audioTrackFiles += spec to file
                     } catch (e: CancellationException) {
                         throw e
@@ -326,21 +335,35 @@ object VideoExporter {
             val startFrame = (spec.startS * mixSampleRate).toInt()
             val durS = if (spec.durS > 0) spec.durS
             else durationUs / 1_000_000.0 - spec.startS
+            // Speed segmen CapCut: sumber yang dibaca durS*speed,
+            // lalu di-resample linear ke durasi timeline (pitch ikut
+            // berubah, seperti speed clip biasa).
+            val speed = if (spec.speed > 0) spec.speed else 1.0
             val pcm = decodeAudioSegment(
                 file,
                 srcUs = (spec.srcS * 1_000_000).toLong().coerceAtLeast(0L),
-                durUs = (durS * 1_000_000).toLong().coerceAtLeast(0L)
+                durUs = (durS * speed * 1_000_000).toLong().coerceAtLeast(0L)
             ) ?: continue
             val frames = pcm.size / 2
-            for (i in 0 until frames) {
+            val outFrames = (durS * mixSampleRate).toInt().coerceAtLeast(0)
+            for (i in 0 until outFrames) {
                 val outFrame = startFrame + i
                 if (outFrame < 0) continue
                 if (outFrame >= totalFrames) break
                 val tS = outFrame.toDouble() / mixSampleRate
                 val volume = volumeAt(spec, tS)
                 if (volume == 0f) continue
-                mix[outFrame * 2] += pcm[i * 2] * volume
-                mix[outFrame * 2 + 1] += pcm[i * 2 + 1] * volume
+                val srcPos = i * speed
+                val srcIndex = srcPos.toInt()
+                if (srcIndex >= frames) break
+                val frac = (srcPos - srcIndex).toFloat()
+                val nextIndex = minOf(srcIndex + 1, frames - 1)
+                val left = pcm[srcIndex * 2] * (1f - frac) +
+                    pcm[nextIndex * 2] * frac
+                val right = pcm[srcIndex * 2 + 1] * (1f - frac) +
+                    pcm[nextIndex * 2 + 1] * frac
+                mix[outFrame * 2] += left * volume
+                mix[outFrame * 2 + 1] += right * volume
             }
         }
         for (i in mix.indices) {
