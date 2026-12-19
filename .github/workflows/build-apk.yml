@@ -51,13 +51,13 @@ jobs:
       - name: Siapkan nama file APK
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk dist/meowkit-v0.3.0.apk
+          cp app/build/outputs/apk/release/app-release.apk dist/meowkit-v0.4.0.apk
           ls -lh dist/
 
       - name: Verifikasi tanda tangan release key
         run: |
           APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
-          "$APKSIGNER" verify --print-certs dist/meowkit-v0.3.0.apk | tee /tmp/certs.txt
+          "$APKSIGNER" verify --print-certs dist/meowkit-v0.4.0.apk | tee /tmp/certs.txt
           DIGEST=$(grep -i "SHA-256 digest" /tmp/certs.txt | head -1 | sed 's/.*: //' | tr -d ': ' | tr 'A-F' 'a-f')
           echo "Signer SHA-256: $DIGEST"
           test "$DIGEST" = "922907ccfa442d90b505b777461b9f2004ba6255b880f2e2abfdc41fa8ddfa01"
@@ -65,27 +65,27 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: meowkit-v0.3.0-apk
-          path: dist/meowkit-v0.3.0.apk
+          name: meowkit-v0.4.0-apk
+          path: dist/meowkit-v0.4.0.apk
 
-      - name: Buat / perbarui GitHub Release v0.3.0
+      - name: Buat / perbarui GitHub Release v0.4.0
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.3.0
-          name: Meowkit v0.3.0
+          tag_name: v0.4.0
+          name: Meowkit v0.4.0
           body: |
-            Aplikasi Android Meowkit v0.3.0 — perombakan besar tab Template.
+            Aplikasi Android Meowkit v0.4.0 — editor rasa templateviral, identitas neo-brutalism kuning Meowkit.
 
-            - Tampilan native baru yang bersih dan sederhana; semua tombol utama selebar penuh.
-            - Katalog memuat seluruh template (419) halaman demi halaman; posisi scroll, filter, dan pencarian dipertahankan saat kembali dari detail/editor.
-            - Foto diisi per kotak slot: ketuk kotak untuk memilih, mengganti, atau menghapus foto slot itu saja.
-            - Editor dengan preview video langsung memakai foto kamu: play/pause, scrubber, dan musik template ikut bunyi. Preview dan export memakai jalur render yang sama.
-            - Efek template Alight Motion kini dirender memakai shader aslinya yang diunduh runtime (tile, motion blur, exposure, wave warp, lift, gaussian blur, wipe, luma key, shadow, dll), termasuk grup bersarang (embed) dan teks yang digambar ulang. Yang masih belum bisa dirender didaftar jujur di aplikasi.
-            - Template CapCut tetap mode sederhana mengikuti timing slot + musik, dilabeli jujur.
-            - Tab Beranda tetap web Meowkit di dalam aplikasi, unduhan masuk folder Download.
+            - Editor satu layar: bar atas ✕ + judul + Export, canvas preview besar dengan foto kamu, kontrol waktu + play/pause + suara, strip slot foto bernomor dengan ikon pensil. Paragraf panjang diringkas ke tombol Detail.
+            - PERBAIKAN SUARA EXPORT: audio template selalu di-transcode ke AAC-LC, titik mulai musik di-seek/di-trim dengan benar, dan file hasil diverifikasi mengandung trek audio. Template tanpa musik diperingatkan sebelum export.
+            - Pilihan export sebelum render: 540p hemat / 720p HD / 1080p Full HD mengikuti rasio template, 30 fps, perkiraan ukuran file.
+            - Selesai export muncul sheet melayang: tersimpan di galeri Movies/Meowkit, bagikan ke WhatsApp/Instagram/lainnya, Putar, Tutup.
+            - Tempel link template lain di katalog: CapCut / Alight Motion langsung, TikTok / YouTube dicarikan presetnya. Hasil impor langsung bisa diedit.
+            - Template dua ukuran (mis. 1:1 dan 9:16) memakai data resmi server: ketuk kartu berlabel "n ukuran", pilih ukuran dengan cover tiap opsi.
+            - Katalog: kartu yang terlihat memutar preview otomatis muted (maks 4 bersamaan), berhenti di luar layar.
             - Izin tetap hanya INTERNET dan ACCESS_NETWORK_STATE.
 
-            Pengguna v0.2.1/v0.2.2 bisa langsung install menimpa (release key sama). Pengguna v0.2.0 (debug key) tetap harus uninstall dulu.
+            Pengguna v0.2.1 ke atas bisa langsung install menimpa (release key sama). Pengguna v0.2.0 (debug key) tetap harus uninstall dulu.
 
-            Install: unduh `meowkit-v0.3.0.apk`, buka file-nya, izinkan install dari sumber tidak dikenal bila diminta Android.
-          files: dist/meowkit-v0.3.0.apk
+            Install: unduh `meowkit-v0.4.0.apk`, buka file-nya, izinkan install dari sumber tidak dikenal bila diminta Android.
+          files: dist/meowkit-v0.4.0.apk

@@ -1,8 +1,8 @@
 # Meowkit (Android)
 
-Aplikasi Android Meowkit v0.3.0 — Kotlin + Jetpack Compose, package `id.meowku.meowkit`.
+Aplikasi Android Meowkit v0.4.0 — Kotlin + Jetpack Compose, package `id.meowku.meowkit`.
 
-Unduh APK: lihat halaman **Releases** repo ini (`meowkit-v0.3.0.apk`), lalu install di HP.
+Unduh APK: lihat halaman **Releases** repo ini (`meowkit-v0.4.0.apk`), lalu install di HP.
 Kalau Android minta izin "install dari sumber tidak dikenal", izinkan untuk browser/file manager yang kamu pakai membuka APK-nya.
 Pengguna v0.2.1/v0.2.2 bisa langsung install menimpa; pengguna v0.2.0 (debug key) harus uninstall dulu.
 
@@ -15,11 +15,11 @@ Pengguna v0.2.1/v0.2.2 bisa langsung install menimpa; pengguna v0.2.0 (debug key
 - **Tab Template** — katalog template viral native dari API
   `https://templateviral.web.id/api/templates` (tidak ditanam di APK).
   Seluruh katalog dimuat halaman demi halaman (60 per halaman sampai habis,
-  419 template saat v0.3.0 dibuat) dengan grid cover 2 kolom, pencarian judul,
+  419 template saat v0.4.0 dibuat) dengan grid cover 2 kolom, pencarian judul,
   dan filter Semua/CapCut/Alight Motion. Posisi scroll, filter, dan pencarian
   dipertahankan saat kembali dari detail/editor dan saat pindah tab.
 
-## Editor template (v0.3.0)
+## Editor template (v0.4.0)
 
 Ketuk template untuk detail + preview video, lalu **Pakai Template** membuka editor:
 
@@ -32,8 +32,31 @@ Ketuk template untuk detail + preview video, lalu **Pakai Template** membuka edi
   template yang ikut bunyi dan tersinkron sebisa mungkin saat play/pause/scrub.
   Preview dirender di resolusi lebih rendah demi kelancaran, tetapi komposisi
   dan efeknya sama dengan export karena memakai jalur render yang sama.
-- **Export Video** selebar penuh dengan progres dan tombol batal; hasil MP4
-  tersimpan ke galeri folder **Movies/Meowkit**, ada tombol Buka/Bagikan.
+- **Tata letak editor seperti templateviral/CapCut** (bar atas ✕ + judul +
+  Export, canvas besar, kontrol waktu + play/pause + suara, strip slot foto
+  bernomor dengan ikon pensil, satu layar) dengan desain neo-brutalism kuning
+  khas Meowkit. Paragraf penjelasan panjang diringkas ke tombol Detail.
+- **Pilihan export** sebelum render: 540p hemat / 720p HD / 1080p Full HD
+  mengikuti rasio template, 30 fps, dengan perkiraan ukuran file. Default 720p.
+- **Musik hasil export diperbaiki:** audio template selalu di-transcode ke
+  AAC-LC (format mentah ADTS/HE-AACv2 bisa diterima muxer tapi bisu di
+  pemutar), titik mulai di file musik (`src`) di-seek dan di-trim, titik
+  mulai di timeline (`start`) dihormati, dan file final diverifikasi
+  mengandung trek audio sebelum disimpan. Template tanpa musik diberi
+  peringatan jujur di sheet export sebelum render.
+- **Sheet hasil export** melayang setelah selesai: info tersimpan di galeri
+  Movies/Meowkit, tombol bagikan WhatsApp/Instagram/lainnya, Putar, Tutup.
+- **Katalog:** varian template yang sama beda ukuran memakai field resmi
+  `projects` dari API (mis. 1:1 dan 9:16); kartu berlabel "n ukuran",
+  diketuk muncul pemilih ukuran dengan cover tiap opsi. Kartu yang terlihat
+  memutar preview otomatis (muted, loop, maks 4 bersamaan) dan berhenti di
+  luar layar/detail/editor.
+- **Tempel link template lain:** bar impor di katalog menerima link CapCut /
+  Alight Motion (langsung) dan TikTok / YouTube (preset dicari dari video).
+  Cookie guest server disimpan persisten karena polling impor wajib memakai
+  cookie yang sama. Hasil impor langsung masuk editor; bila ada beberapa
+  ukuran, pemilih ukuran muncul dulu. Template hasil impor berstatus pending
+  di server (tidak masuk katalog publik, preview video bisa tidak ada).
 
 ## Render & efek
 
@@ -68,7 +91,7 @@ dirender, dan daftar yang belum didukung — tidak ada yang diam-diam hilang.
   Kalau musik gagal diambil/digabungkan, video tetap jadi tanpa suara dan
   aplikasi memberi tahu.
 
-## Batas v0.3.0 (jujur)
+## Batas v0.4.0 (jujur)
 
 - Belum paritas penuh CapCut/Alight Motion. Yang masih belum dirender dan
   didaftar di aplikasi per template: video bawaan template, penggandaan
@@ -95,7 +118,7 @@ app/src/main/java/id/meowku/meowkit/
 │   ├── RenderSession.kt     # sesi preview+export yang sama per template+foto
 │   └── VideoExporter.kt     # encode AVC, mux musik, simpan galeri
 └── ui/
-    ├── Theme.kt             # bahasa desain bersih v0.3.0 + tombol full-width
+    ├── Theme.kt             # bahasa desain bersih v0.4.0 + tombol full-width
     ├── WebScreen.kt         # tab Beranda (WebView terkunci domain sendiri)
     ├── TemplateScreen.kt    # katalog penuh + pencarian/filter
     ├── DetailScreen.kt      # detail + preview video template

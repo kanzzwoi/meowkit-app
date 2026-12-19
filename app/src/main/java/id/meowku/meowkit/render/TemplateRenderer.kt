@@ -28,6 +28,7 @@ interface TemplateRenderer {
     suspend fun export(
         context: Context,
         session: RenderSession,
+        settings: ExportSettings,
         onProgress: (percent: Int, stage: String) -> Unit
     ): ExportResult
 }
@@ -46,8 +47,9 @@ object NativeRenderer : TemplateRenderer {
     override suspend fun export(
         context: Context,
         session: RenderSession,
+        settings: ExportSettings,
         onProgress: (percent: Int, stage: String) -> Unit
-    ): ExportResult = VideoExporter.export(context, session, onProgress)
+    ): ExportResult = VideoExporter.export(context, session, settings, onProgress)
 }
 
 object TemplateRendererProvider {

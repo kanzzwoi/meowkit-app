@@ -1,6 +1,7 @@
 package id.meowku.meowkit.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,6 +25,9 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -39,6 +43,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.MediaItem
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import id.meowku.meowkit.data.TemplateApi
 import id.meowku.meowkit.data.TemplateItem
@@ -71,7 +81,7 @@ class CatalogState {
 }
 
 @Composable
-fun TemplateScreen(state: CatalogState, onOpenTemplate: (TemplateItem) -> Unit) {
+fun TemplateScreen(state: CatalogState, isActive: Boolean = true, onOpenTemplate: (TemplateItem) -> Unit) {
     val scope = rememberCoroutineScope()
 
     fun loadAllPages() {
@@ -110,6 +120,30 @@ fun TemplateScreen(state: CatalogState, onOpenTemplate: (TemplateItem) -> Unit) 
             (state.query.isBlank() ||
                 item.title.contains(state.query.trim(), ignoreCase = true))
     }
+    var variantChoice by remember { mutableStateOf<Pair<String, List<id.meowku.meowkit.data.TemplateVariant>>?>(null) }
+    var importLink by remember { mutableStateOf("") }
+    var importing by remember { mutableStateOf(false) }
+    var importStep by remember { mutableStateOf<String?>(null) }
+    var importError by remember { mutableStateOf<String?>(null) }
+    val context = LocalContext.current
+    fun openVariant(variant: id.meowku.meowkit.data.TemplateVariant) {
+        scope.launch {
+            try {
+                onOpenTemplate(TemplateApi.fetchDetail(variant.id))
+            } catch (e: Exception) {
+                importError = "Template gagal dibuka: ${e.message ?: "coba lagi"}"
+            }
+        }
+    }
+    // Autoplay hemat: hanya 4 kartu teratas yang terlihat, muted, loop.
+    val autoplayKeys by remember {
+        derivedStateOf {
+            state.gridState.layoutInfo.visibleItemsInfo
+                .mapNotNull { it.key as? String }
+                .take(4)
+                .toSet()
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize().background(Mk.Bg)) {
         Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
@@ -147,20 +181,85 @@ fun TemplateScreen(state: CatalogState, onOpenTemplate: (TemplateItem) -> Unit) 
                 modifier = Modifier.fillMaxWidth()
             )
             Spacer(Modifier.height(10.dp))
+            // Tempel link template lain (CapCut/Alight Motion/TikTok/YouTube).
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = importLink,
+                    onValueChange = { importLink = it; importError = null },
+                    placeholder = { Text("Tempel link template…", color = Mk.Faint) },
+                    singleLine = true,
+                    enabled = !importing,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = Mk.Surface,
+                        unfocusedContainerColor = Mk.Surface,
+                        focusedBorderColor = Mk.Ink,
+                        unfocusedBorderColor = Mk.Ink
+                    ),
+                    modifier = Modifier.weight(1f)
+                )
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(if (importing || importLink.isBlank()) Mk.SurfaceMuted else Mk.Accent)
+                        .border(2.dp, Mk.Ink, RoundedCornerShape(14.dp))
+                        .clickable(enabled = !importing && importLink.isNotBlank()) {
+                            importing = true
+                            importError = null
+                            importStep = "Mengirim link…"
+                            scope.launch {
+                                try {
+                                    val result = TemplateApi.importLink(context, importLink) { step ->
+                                        importStep = step
+                                    }
+                                    importLink = ""
+                                    if (result.variants.size > 1) {
+                                        variantChoice = result.title to result.variants
+                                    } else {
+                                        openVariant(result.variants.first())
+                                    }
+                                } catch (e: Exception) {
+                                    importError = e.message ?: "Impor gagal, coba lagi."
+                                } finally {
+                                    importing = false
+                                    importStep = null
+                                }
+                            }
+                        }
+                        .padding(horizontal = 16.dp, vertical = 14.dp)
+                ) {
+                    Text(
+                        if (importing) "…" else "Impor",
+                        fontWeight = FontWeight.Bold, color = Mk.Ink, fontSize = 14.sp
+                    )
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                importStep ?: importError
+                    ?: "Punya template lain? Tempel link CapCut / Alight Motion / " +
+                        "TikTok / YouTube di atas, nanti langsung bisa diedit di sini.",
+                fontSize = 12.sp,
+                color = if (importError != null) Mk.Danger else Mk.Muted
+            )
+            Spacer(Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TemplateFilter.entries.forEach { f ->
                     val selected = state.filter == f
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(999.dp))
-                            .background(if (selected) Mk.Ink else Mk.Surface)
+                            .background(if (selected) Mk.Accent else Mk.Surface)
+                            .border(2.dp, Mk.Ink, RoundedCornerShape(999.dp))
                             .clickable { state.filter = f }
                             .padding(horizontal = 14.dp, vertical = 8.dp)
                     ) {
                         Text(
                             f.label,
-                            color = if (selected) androidx.compose.ui.graphics.Color.White
-                            else Mk.Muted,
+color = Mk.Ink,
                             fontWeight = FontWeight.SemiBold,
                             fontSize = 13.sp
                         )
@@ -226,7 +325,17 @@ fun TemplateScreen(state: CatalogState, onOpenTemplate: (TemplateItem) -> Unit) 
                     modifier = Modifier.fillMaxSize()
                 ) {
                     items(visible, key = { it.id }) { item ->
-                        TemplateCard(item) { onOpenTemplate(item) }
+                        TemplateCard(
+                            item = item,
+                            variantCount = item.projects.size,
+                            autoplay = isActive && item.id in autoplayKeys
+                        ) {
+                            if (item.projects.size > 1) {
+                                variantChoice = item.title to item.projects
+                            } else {
+                                onOpenTemplate(item)
+                            }
+                        }
                     }
                     if (state.loading && state.items.isNotEmpty()) {
                         item(span = { GridItemSpan(2) }) {
@@ -252,10 +361,75 @@ fun TemplateScreen(state: CatalogState, onOpenTemplate: (TemplateItem) -> Unit) 
             }
         }
     }
+
+    val choice = variantChoice
+    if (choice != null) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { variantChoice = null },
+            containerColor = Mk.Bg,
+            title = {
+                Column {
+                    Text(
+                        choice.first,
+                        fontWeight = FontWeight.Bold, color = Mk.Ink, fontSize = 17.sp
+                    )
+                    Text(
+                        "Pilih salah satu untuk diedit",
+                        fontSize = 13.sp, color = Mk.Muted
+                    )
+                }
+            },
+            text = {
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    for (variant in choice.second) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Mk.Surface)
+                                .border(2.dp, Mk.Ink, RoundedCornerShape(14.dp))
+                                .clickable {
+                                    variantChoice = null
+                                    openVariant(variant)
+                                }
+                                .padding(8.dp)
+                        ) {
+                            AsyncImage(
+                                model = variant.coverUrl,
+                                contentDescription = variant.title,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .aspectRatio(3f / 4f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Mk.SurfaceMuted)
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                variant.title,
+                                fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Mk.Ink,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                variant.ratio.ifBlank { "Ukuran template" },
+                                fontSize = 12.sp, color = Mk.Muted
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                androidx.compose.material3.TextButton(onClick = { variantChoice = null }) {
+                    Text("Batal", color = Mk.Muted, fontWeight = FontWeight.Bold)
+                }
+            }
+        )
+    }
 }
 
 @Composable
-private fun TemplateCard(item: TemplateItem, onClick: () -> Unit) {
+private fun TemplateCard(item: TemplateItem, variantCount: Int = 1, autoplay: Boolean = false, onClick: () -> Unit) {
     MkCard(onClick = onClick) {
         Column {
             Box {
@@ -268,12 +442,24 @@ private fun TemplateCard(item: TemplateItem, onClick: () -> Unit) {
                         .aspectRatio(3f / 4f)
                         .background(Mk.SurfaceMuted)
                 )
+                if (autoplay) {
+                    AutoplayPreview(item)
+                }
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .padding(8.dp)
                 ) {
                     MkBadge(item.durationLabel, dark = true)
+                }
+                if (variantCount > 1) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(8.dp)
+                    ) {
+                        MkBadge("$variantCount ukuran", accent = true)
+                    }
                 }
                 Box(
                     modifier = Modifier
@@ -302,4 +488,34 @@ private fun TemplateCard(item: TemplateItem, onClick: () -> Unit) {
             }
         }
     }
+}
+
+
+/** Preview video katalog: autoplay muted loop, hanya untuk kartu terlihat. */
+@Composable
+private fun AutoplayPreview(item: TemplateItem) {
+    val context = LocalContext.current
+    val player = remember(item.id) {
+        ExoPlayer.Builder(context).build().apply {
+            setMediaItem(MediaItem.fromUri(item.previewUrl))
+            repeatMode = ExoPlayer.REPEAT_MODE_ONE
+            volume = 0f
+            prepare()
+            playWhenReady = true
+        }
+    }
+    DisposableEffect(player) { onDispose { player.release() } }
+    AndroidView(
+        factory = { ctx ->
+            PlayerView(ctx).apply {
+                this.player = player
+                useController = false
+                resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                setBackgroundColor(android.graphics.Color.BLACK)
+            }
+        },
+        modifier = Modifier
+            .fillMaxWidth()
+            .aspectRatio(3f / 4f)
+    )
 }

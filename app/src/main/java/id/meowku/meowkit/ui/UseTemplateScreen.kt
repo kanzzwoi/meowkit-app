@@ -12,29 +12,33 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -52,6 +56,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -60,21 +65,25 @@ import androidx.media3.exoplayer.ExoPlayer
 import coil.compose.AsyncImage
 import id.meowku.meowkit.data.TemplateItem
 import id.meowku.meowkit.render.ExportResult
+import id.meowku.meowkit.render.ExportSettings
 import id.meowku.meowkit.render.RenderPlan
 import id.meowku.meowkit.render.RenderSession
 import id.meowku.meowkit.render.TemplateRendererProvider
+import id.meowku.meowkit.render.estimatedExportMb
 import id.meowku.meowkit.render.formatTimeLabel
-import id.meowku.meowkit.render.outputSize
+import id.meowku.meowkit.render.outputSizeFor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * Layar editor template: isi foto per kotak slot, preview video langsung
- * memainkan hasil dengan foto user (play/pause, scrubber, musik ikut),
- * lalu Export Video. Preview dan export memakai jalur render yang sama.
+ * Editor template v0.4: tata letak seperti templateviral/CapCut
+ * (bar atas X + judul + Export, canvas besar, kontrol waktu,
+ * strip slot foto di bawah, satu layar), desain neo-brutalism
+ * kuning khas Meowkit.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
     val context = LocalContext.current
@@ -90,6 +99,7 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
     var preparing by remember(item.id) { mutableStateOf(false) }
     var frameBitmap by remember(item.id) { mutableStateOf<Bitmap?>(null) }
     var playing by remember(item.id) { mutableStateOf(true) }
+    var muted by remember(item.id) { mutableStateOf(false) }
     var positionUs by remember(item.id) { mutableLongStateOf(0L) }
     var scrubbing by remember(item.id) { mutableStateOf(false) }
     var pendingSlot by remember(item.id) { mutableIntStateOf(-1) }
@@ -98,6 +108,10 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
     var progress by remember(item.id) { mutableIntStateOf(0) }
     var stage by remember(item.id) { mutableStateOf("") }
     var result by remember(item.id) { mutableStateOf<ExportResult?>(null) }
+    var showResult by remember(item.id) { mutableStateOf(false) }
+    var showExportSheet by remember(item.id) { mutableStateOf(false) }
+    var exportSettings by remember(item.id) { mutableStateOf(ExportSettings.HD) }
+    var showInfo by remember(item.id) { mutableStateOf(false) }
     var error by remember(item.id) { mutableStateOf<String?>(null) }
     var exportJob by remember(item.id) { mutableStateOf<Job?>(null) }
 
@@ -105,12 +119,10 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
         .coerceAtLeast(1_000_000L)
     val filledCount = photos.count { it != null }
     val allFilled = filledCount >= slotCount
+    val canExport = allFilled && session != null && !preparing && !exporting
 
-    // Musik template untuk preview.
     val musicPlayer = remember(item.id) { ExoPlayer.Builder(context).build() }
-    DisposableEffect(musicPlayer) {
-        onDispose { musicPlayer.release() }
-    }
+    DisposableEffect(musicPlayer) { onDispose { musicPlayer.release() } }
     LaunchedEffect(plan?.audioUrl) {
         val url = plan?.audioUrl
         if (url != null) {
@@ -122,19 +134,12 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
             }
         }
     }
+    LaunchedEffect(muted) { musicPlayer.volume = if (muted) 0f else 1f }
 
-    LaunchedEffect(item.id) {
-        plan = renderer.loadPlan(item)
-    }
-
-    // Sesuaikan jumlah kotak slot dengan rencana render.
+    LaunchedEffect(item.id) { plan = renderer.loadPlan(item) }
     LaunchedEffect(slotCount) {
-        if (photos.size != slotCount) {
-            photos = List(slotCount) { photos.getOrNull(it) }
-        }
+        if (photos.size != slotCount) photos = List(slotCount) { photos.getOrNull(it) }
     }
-
-    // Siapkan ulang sesi render tiap foto berubah.
     LaunchedEffect(plan, photos) {
         val currentPlan = plan ?: return@LaunchedEffect
         if (photos.size != currentPlan.slotCount) return@LaunchedEffect
@@ -144,10 +149,7 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
         session = null
         old?.release()
         try {
-            session = renderer.prepareSession(
-                context.applicationContext, item, currentPlan, photos
-            )
-            result = null
+            session = renderer.prepareSession(context.applicationContext, item, currentPlan, photos)
             error = null
         } catch (e: CancellationException) {
             throw e
@@ -157,17 +159,13 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
             preparing = false
         }
     }
-
     DisposableEffect(item.id) {
         onDispose {
             val s = session
             session = null
             if (s != null) {
-                // Scope komposisi ikut mati saat layar ditutup, jadi
-                // pelepasan sesi memakai scope lepas.
-                kotlinx.coroutines.CoroutineScope(
-                    kotlinx.coroutines.Dispatchers.Default
-                ).launch { s.release() }
+                kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Default)
+                    .launch { s.release() }
             }
         }
     }
@@ -175,26 +173,25 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
     fun syncMusic(posUs: Long, forceSeek: Boolean = false) {
         val currentPlan = plan ?: return
         if (currentPlan.audioUrl == null) return
-        val targetMs = (currentPlan.audioStartS * 1000).toLong() + posUs / 1000
+        val targetMs = (currentPlan.audioStartS * 1000).toLong() +
+            (posUs / 1000 - (currentPlan.audioTimelineStartS * 1000).toLong()).coerceAtLeast(0L)
         try {
             if (forceSeek || kotlin.math.abs(musicPlayer.currentPosition - targetMs) > 600) {
                 musicPlayer.seekTo(targetMs)
             }
-            if (playing && !scrubbing) musicPlayer.play() else musicPlayer.pause()
+            if (playing && !scrubbing && !exporting) musicPlayer.play() else musicPlayer.pause()
         } catch (e: Exception) {
-            // Abaikan: sinkron musik bersifat usaha terbaik.
+            // Sinkron musik usaha terbaik.
         }
     }
 
-    // Loop preview: posisi mengikuti jam dinding, frame yang lambat
-    // dirender dilewati supaya tetap real-time di HP.
-    LaunchedEffect(session, playing, scrubbing) {
+    LaunchedEffect(session, playing, scrubbing, exporting) {
         val currentSession = session ?: return@LaunchedEffect
         if (!playing || scrubbing || exporting) {
             try {
                 frameBitmap = currentSession.renderPreviewFrame(positionUs)
             } catch (e: Exception) {
-                // Frame preview gagal sesekali tidak menghentikan editor.
+                // Frame sesekali gagal tidak menghentikan editor.
             }
             syncMusic(positionUs)
             return@LaunchedEffect
@@ -234,14 +231,16 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
     val multiPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(slotCount.coerceAtLeast(2))
     ) { uris ->
-        if (uris.isNotEmpty()) {
-            photos = List(slotCount) { uris.getOrNull(it) }
-        }
+        if (uris.isNotEmpty()) photos = List(slotCount) { uris.getOrNull(it) }
+    }
+    fun pickPhoto(slot: Int) {
+        pendingSlot = slot
+        singlePicker.launch(
+            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+        )
     }
 
-    BackHandler {
-        if (exporting) exportJob?.cancel() else onBack()
-    }
+    BackHandler { if (exporting) exportJob?.cancel() else onBack() }
 
     val ratio = if ((plan?.width ?: item.width) > 0 && (plan?.height ?: item.height) > 0) {
         ((plan?.width ?: item.width).toFloat() / (plan?.height ?: item.height).toFloat())
@@ -251,50 +250,86 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
     }
 
     Column(modifier = Modifier.fillMaxSize().background(Mk.Bg)) {
-        MkTopBar(
-            title = "Editor Template",
-            subtitle = item.title,
-            onBack = if (exporting) null else onBack
-        )
-
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp)
+        // ---- Bar atas: X, judul, Export ----
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            // ---- Preview video dengan foto user ----
             Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(Color.Black)
+                    .size(38.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Mk.Surface)
+                    .border(2.dp, Mk.Ink, RoundedCornerShape(10.dp))
+                    .clickable(enabled = !exporting) { onBack() },
+                contentAlignment = Alignment.Center
             ) {
-                val bmp = frameBitmap
-                if (bmp != null) {
-                    AndroidView(
-                        factory = { ctx ->
-                            ImageView(ctx).apply {
-                                scaleType = ImageView.ScaleType.FIT_XY
-                                setBackgroundColor(android.graphics.Color.BLACK)
-                            }
-                        },
-                        update = { it.setImageBitmap(bmp) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 500.dp)
-                            .aspectRatio(ratio)
-                    )
-                } else {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 500.dp)
-                            .aspectRatio(ratio),
-                        contentAlignment = Alignment.Center
-                    ) {
+                Text("✕", fontSize = 16.sp, color = Mk.Ink, fontWeight = FontWeight.Bold)
+            }
+            Spacer(Modifier.width(12.dp))
+            Text(
+                item.title,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Bold,
+                color = Mk.Ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(10.dp))
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(if (canExport) Mk.Accent else Color(0xFFE8E2D2))
+                    .border(2.dp, Mk.Ink, RoundedCornerShape(12.dp))
+                    .clickable(enabled = canExport) { showExportSheet = true }
+                    .padding(horizontal = 18.dp, vertical = 9.dp)
+            ) {
+                Text(
+                    "Export",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (canExport) Mk.Ink else Mk.Faint
+                )
+            }
+        }
+
+        // ---- Canvas preview besar ----
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .padding(horizontal = 14.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            MkShadowBox(
+                modifier = Modifier.fillMaxHeight(),
+                radius = 18.dp
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .aspectRatio(ratio)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(Color.Black)
+                        .border(2.dp, Mk.Ink, RoundedCornerShape(18.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    val bmp = frameBitmap
+                    if (bmp != null) {
+                        AndroidView(
+                            factory = { ctx ->
+                                ImageView(ctx).apply {
+                                    scaleType = ImageView.ScaleType.FIT_XY
+                                    setBackgroundColor(android.graphics.Color.BLACK)
+                                }
+                            },
+                            update = { it.setImageBitmap(bmp) },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            CircularProgressIndicator(color = Color.White)
+                            CircularProgressIndicator(color = Mk.Accent)
                             Spacer(Modifier.height(10.dp))
                             Text(
                                 if (plan == null) "Membaca info template…"
@@ -304,280 +339,234 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
                             )
                         }
                     }
-                }
-                if (preparing && bmp != null) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(10.dp)
-                    ) {
-                        MkBadge("Memperbarui preview…", dark = true)
-                    }
-                }
-                if (!allFilled) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomStart)
-                            .padding(10.dp)
-                    ) {
-                        MkBadge(
-                            "Preview penanda: ${slotCount - filledCount} slot kosong",
-                            dark = true
-                        )
-                    }
-                }
-            }
-
-            // ---- Kontrol preview: play/pause + scrubber + waktu ----
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .background(Mk.Ink)
-                        .clickable(enabled = session != null && !exporting) {
-                            playing = !playing
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        if (playing) "❚❚" else "▶",
-                        color = Color.White,
-                        fontSize = if (playing) 13.sp else 16.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-                Slider(
-                    value = (positionUs.toFloat() / durationUs.toFloat()).coerceIn(0f, 1f),
-                    onValueChange = { value ->
-                        scrubbing = true
-                        positionUs = (value * durationUs).toLong()
-                    },
-                    onValueChangeFinished = {
-                        scrubbing = false
-                        syncMusic(positionUs, forceSeek = true)
-                    },
-                    colors = SliderDefaults.colors(
-                        thumbColor = Mk.Accent,
-                        activeTrackColor = Mk.Accent,
-                        inactiveTrackColor = Mk.Border
-                    ),
-                    modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
-                )
-                Text(
-                    "${formatTimeLabel(positionUs / 1_000_000.0)} / " +
-                        formatTimeLabel(durationUs / 1_000_000.0),
-                    fontSize = 12.sp,
-                    color = Mk.Muted
-                )
-            }
-            if (plan?.audioUrl == null && plan != null) {
-                Text(
-                    "Template ini tanpa musik yang bisa diambil.",
-                    fontSize = 12.sp,
-                    color = Mk.Muted
-                )
-            }
-
-            Spacer(Modifier.height(18.dp))
-
-            // ---- Slot foto per kotak ----
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    "Foto kamu",
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = Mk.Ink
-                )
-                Text(
-                    "$filledCount dari $slotCount terisi",
-                    fontSize = 12.sp,
-                    color = Mk.Muted
-                )
-            }
-            Spacer(Modifier.height(4.dp))
-            Text(
-                "Ketuk tiap kotak untuk memilih, mengganti, atau menghapus " +
-                    "foto slot itu saja.",
-                fontSize = 12.sp,
-                color = Mk.Muted
-            )
-            Spacer(Modifier.height(10.dp))
-
-            val rows = (slotCount + 2) / 3
-            for (r in 0 until rows) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    for (c in 0 until 3) {
-                        val index = r * 3 + c
-                        if (index >= slotCount) {
-                            Spacer(Modifier.weight(1f))
-                        } else {
-                            SlotBox(
-                                index = index,
-                                uri = photos.getOrNull(index),
-                                enabled = !exporting,
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                if (photos.getOrNull(index) == null) {
-                                    pendingSlot = index
-                                    singlePicker.launch(
-                                        PickVisualMediaRequest(
-                                            ActivityResultContracts.PickVisualMedia.ImageOnly
-                                        )
-                                    )
-                                } else {
-                                    slotMenu = index
-                                }
-                            }
+                    if (!allFilled && bmp != null) {
+                        Box(modifier = Modifier.align(Alignment.BottomStart).padding(10.dp)) {
+                            MkBadge("${slotCount - filledCount} slot kosong", dark = true)
                         }
                     }
-                }
-                Spacer(Modifier.height(10.dp))
-            }
-
-            if (slotCount > 1) {
-                MkSecondaryButton(
-                    text = "Pilih semua sekaligus",
-                    enabled = !exporting
-                ) {
-                    multiPicker.launch(
-                        PickVisualMediaRequest(
-                            ActivityResultContracts.PickVisualMedia.ImageOnly
-                        )
-                    )
-                }
-                Spacer(Modifier.height(14.dp))
-            }
-
-            PlanCard(plan, session)
-
-            val done = result
-            if (done != null && !exporting) {
-                Spacer(Modifier.height(14.dp))
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(Mk.Radius))
-                        .background(Mk.SuccessSoft)
-                        .padding(14.dp)
-                ) {
-                    Column {
-                        Text(
-                            "Video jadi!",
-                            fontWeight = FontWeight.Bold,
-                            color = Mk.Ink,
-                            fontSize = 16.sp
-                        )
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            "Tersimpan di galeri folder Movies/Meowkit " +
-                                "(${done.displayName})." +
-                                if (done.audioIncluded) " Musik template ikut."
-                                else " Tanpa musik.",
-                            color = Mk.Ink,
-                            fontSize = 13.sp
-                        )
-                        for (note in done.notes) {
-                            Spacer(Modifier.height(4.dp))
-                            Text("• $note", color = Mk.Muted, fontSize = 12.sp)
-                        }
-                        Spacer(Modifier.height(12.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Box(modifier = Modifier.weight(1f)) {
-                                MkSecondaryButton(text = "Buka Video") {
-                                    try {
-                                        val intent = Intent(Intent.ACTION_VIEW).apply {
-                                            setDataAndType(done.uri, "video/mp4")
-                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                        }
-                                        context.startActivity(intent)
-                                    } catch (e: ActivityNotFoundException) {
-                                        error = "Tidak ada aplikasi pemutar video di HP ini. " +
-                                            "Buka dari galeri folder Movies/Meowkit."
-                                    }
-                                }
-                            }
-                            Box(modifier = Modifier.weight(1f)) {
-                                MkSecondaryButton(text = "Bagikan") {
-                                    try {
-                                        val intent = Intent(Intent.ACTION_SEND).apply {
-                                            type = "video/mp4"
-                                            putExtra(Intent.EXTRA_STREAM, done.uri)
-                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                        }
-                                        context.startActivity(
-                                            Intent.createChooser(intent, "Bagikan video")
-                                        )
-                                    } catch (e: ActivityNotFoundException) {
-                                        error = "Tidak ada aplikasi untuk membagikan video."
-                                    }
-                                }
-                            }
+                    if (preparing && bmp != null) {
+                        Box(modifier = Modifier.align(Alignment.TopEnd).padding(10.dp)) {
+                            MkBadge("Memperbarui…", dark = true)
                         }
                     }
                 }
             }
-
-            val errorText = error
-            if (errorText != null && !exporting) {
-                Spacer(Modifier.height(14.dp))
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(Mk.Radius))
-                        .background(Mk.DangerSoft)
-                        .padding(14.dp)
-                ) {
-                    Text(errorText, color = Mk.Ink, fontSize = 13.sp)
-                }
-            }
-            Spacer(Modifier.height(20.dp))
         }
 
-        // ---- Export (selalu selebar penuh, menempel di bawah) ----
-        Column(
+        // ---- Kontrol waktu: waktu, play/pause, suara ----
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                formatTimeLabel(positionUs / 1_000_000.0),
+                fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Mk.Ink
+            )
+            Text(
+                " · ${formatTimeLabel(durationUs / 1_000_000.0)}",
+                fontSize = 13.sp, color = Mk.Muted
+            )
+            Spacer(Modifier.weight(1f))
+            Box(
+                modifier = Modifier
+                    .size(46.dp)
+                    .clip(CircleShape)
+                    .background(Mk.Accent)
+                    .border(2.dp, Mk.Ink, CircleShape)
+                    .clickable(enabled = session != null && !exporting) { playing = !playing },
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    if (playing) "❚❚" else "▶",
+                    color = Mk.Ink,
+                    fontSize = if (playing) 13.sp else 17.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            Spacer(Modifier.weight(1f))
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Mk.Surface)
+                    .border(2.dp, Mk.Ink, RoundedCornerShape(10.dp))
+                    .clickable { muted = !muted },
+                contentAlignment = Alignment.Center
+            ) {
+                Text(if (muted) "🔇" else "🔊", fontSize = 15.sp)
+            }
+        }
+        Slider(
+            value = (positionUs.toFloat() / durationUs.toFloat()).coerceIn(0f, 1f),
+            onValueChange = { value ->
+                scrubbing = true
+                positionUs = (value * durationUs).toLong()
+            },
+            onValueChangeFinished = {
+                scrubbing = false
+                syncMusic(positionUs, forceSeek = true)
+            },
+            colors = SliderDefaults.colors(
+                thumbColor = Mk.Ink,
+                activeTrackColor = Mk.Accent,
+                inactiveTrackColor = Mk.SurfaceMuted
+            ),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).height(28.dp)
+        )
+        Text(
+            "Preview bisa terlihat kurang tajam dibanding hasil export HD",
+            fontSize = 11.sp,
+            color = Mk.Muted,
+            modifier = Modifier.padding(horizontal = 16.dp)
+        )
+
+        // ---- Strip slot foto ----
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(Mk.Surface)
-                .padding(horizontal = 16.dp, vertical = 12.dp)
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            if (exporting) {
-                Text(
-                    stage,
-                    color = Mk.Ink,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Spacer(Modifier.height(8.dp))
-                LinearProgressIndicator(
-                    progress = { progress.coerceIn(0, 100) / 100f },
-                    color = Mk.Accent,
-                    trackColor = Mk.SurfaceMuted,
-                    modifier = Modifier.fillMaxWidth().height(8.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                )
-                Spacer(Modifier.height(6.dp))
-                Text("$progress%", color = Mk.Muted, fontSize = 12.sp)
-                Spacer(Modifier.height(10.dp))
-                MkButton(text = "Batalkan Export", danger = true) {
-                    exportJob?.cancel()
-                }
-            } else {
-                MkButton(
-                    text = "Export Video",
-                    enabled = allFilled && session != null && !preparing
+            for (index in 0 until slotCount) {
+                SlotStripBox(
+                    index = index,
+                    uri = photos.getOrNull(index),
+                    enabled = !exporting
                 ) {
+                    if (photos.getOrNull(index) == null) pickPhoto(index) else slotMenu = index
+                }
+            }
+            if (slotCount > 1) {
+                Column(
+                    modifier = Modifier
+                        .width(76.dp)
+                        .height(96.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Mk.Surface)
+                        .border(2.dp, Mk.Ink, RoundedCornerShape(14.dp))
+                        .clickable(enabled = !exporting) {
+                            multiPicker.launch(
+                                PickVisualMediaRequest(
+                                    ActivityResultContracts.PickVisualMedia.ImageOnly
+                                )
+                            )
+                        }
+                        .padding(6.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Text("▦", fontSize = 20.sp, color = Mk.Ink, fontWeight = FontWeight.Bold)
+                    Text(
+                        "Pilih semua",
+                        fontSize = 11.sp, color = Mk.Ink, fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+
+        // ---- Info kecil satu baris ----
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            val info = when {
+                error != null -> error!!
+                plan == null -> "Membaca info template…"
+                !allFilled -> "Ketuk kotak untuk isi foto · $filledCount dari $slotCount terisi"
+                preparing || session == null -> "Menyiapkan efek template…"
+                plan?.audioUrl == null -> "Siap export · template tanpa musik"
+                else -> "Siap export · musik template ikut"
+            }
+            Text(
+                info,
+                fontSize = 12.sp,
+                color = if (error != null) Mk.Danger else Mk.Muted,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            if (plan != null) {
+                Text(
+                    "Detail ⓘ",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Mk.Ink,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Mk.AccentSoft)
+                        .border(1.5.dp, Mk.Ink, RoundedCornerShape(8.dp))
+                        .clickable { showInfo = true }
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            }
+        }
+    }
+
+    // ---- Sheet pilihan export ----
+    if (showExportSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showExportSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = Mk.Bg
+        ) {
+            Column(modifier = Modifier.padding(horizontal = 18.dp).padding(bottom = 24.dp)) {
+                Text("Export video", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Mk.Ink)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Pilih resolusi. Makin tinggi makin tajam, makin lama dan besar filenya.",
+                    fontSize = 13.sp, color = Mk.Muted
+                )
+                Spacer(Modifier.height(14.dp))
+                for (option in ExportSettings.ALL) {
+                    val currentPlan = plan
+                    val (w, h) = if (currentPlan != null) {
+                        outputSizeFor(currentPlan.width, currentPlan.height, option)
+                    } else {
+                        0 to 0
+                    }
+                    val est = if (currentPlan != null) {
+                        estimatedExportMb(w, h, option, currentPlan.durationS)
+                    } else {
+                        0.0
+                    }
+                    val selected = exportSettings == option
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(if (selected) Mk.Accent else Mk.Surface)
+                            .border(2.dp, Mk.Ink, RoundedCornerShape(14.dp))
+                            .clickable { exportSettings = option }
+                            .padding(horizontal = 14.dp, vertical = 12.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    option.label,
+                                    fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Mk.Ink
+                                )
+                                Text(
+                                    "$w×$h · ${option.fps} fps · ±${"%.1f".format(est)} MB",
+                                    fontSize = 12.sp, color = Mk.Muted
+                                )
+                            }
+                            Text(if (selected) "●" else "○", fontSize = 18.sp, color = Mk.Ink)
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                }
+                if (plan?.audioUrl == null) {
+                    Text(
+                        "⚠ Template ini tidak punya musik yang bisa diambil, " +
+                            "hasil export akan tanpa suara.",
+                        fontSize = 13.sp, color = Mk.Danger, fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(Modifier.height(10.dp))
+                }
+                MkButton(text = "Export sekarang", enabled = canExport) {
                     val currentSession = session ?: return@MkButton
+                    showExportSheet = false
                     playing = false
                     try {
                         musicPlayer.pause()
@@ -589,64 +578,181 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
                     stage = "Memulai export…"
                     result = null
                     error = null
+                    val settings = exportSettings
                     exportJob = scope.launch {
                         try {
-                            result = renderer.export(
-                                context.applicationContext, currentSession
+                            val done = renderer.export(
+                                context.applicationContext, currentSession, settings
                             ) { percent, label ->
                                 progress = percent
                                 stage = label
                             }
+                            result = done
+                            showResult = true
                         } catch (e: CancellationException) {
                             error = "Export dibatalkan. Video belum tersimpan."
                         } catch (e: Exception) {
-                            error = "Export gagal: " +
-                                "${e.message ?: "kesalahan tidak dikenal"}. " +
+                            error = "Export gagal: ${e.message ?: "kesalahan tidak dikenal"}. " +
                                 "Coba lagi, atau pilih foto lain kalau fotonya bermasalah."
                         } finally {
                             exporting = false
                         }
                     }
                 }
-                if (!allFilled) {
-                    Spacer(Modifier.height(8.dp))
-                    val missing = photos.indices
-                        .filter { photos[it] == null }
-                        .joinToString(", ") { "Foto ${it + 1}" }
-                    Text(
-                        "Isi dulu semua kotak untuk export. Masih kosong: $missing.",
-                        color = Mk.Muted,
-                        fontSize = 12.sp
-                    )
-                } else if (preparing || session == null) {
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        "Menyiapkan preview dan efek template…",
-                        color = Mk.Muted,
-                        fontSize = 12.sp
-                    )
-                }
             }
         }
     }
 
-    // Menu slot terisi: ganti / hapus slot itu saja.
+    // ---- Overlay progres export ----
+    if (exporting) {
+        AlertDialog(
+            onDismissRequest = { },
+            containerColor = Mk.Bg,
+            title = { Text("Mengexport video…", fontWeight = FontWeight.Bold, color = Mk.Ink) },
+            text = {
+                Column {
+                    Text(stage, fontSize = 13.sp, color = Mk.Muted)
+                    Spacer(Modifier.height(12.dp))
+                    LinearProgressIndicator(
+                        progress = { progress.coerceIn(0, 100) / 100f },
+                        color = Mk.Accent,
+                        trackColor = Mk.SurfaceMuted,
+                        modifier = Modifier.fillMaxWidth().height(10.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .border(1.5.dp, Mk.Ink, RoundedCornerShape(999.dp))
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text("$progress%", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Mk.Ink)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { exportJob?.cancel() }) {
+                    Text("Batalkan", color = Mk.Danger, fontWeight = FontWeight.Bold)
+                }
+            }
+        )
+    }
+
+    // ---- Sheet hasil export: berhasil + bagikan ----
+    val done = result
+    if (showResult && done != null && !exporting) {
+        ModalBottomSheet(
+            onDismissRequest = { showResult = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = Mk.Bg
+        ) {
+            Column(modifier = Modifier.padding(horizontal = 18.dp).padding(bottom = 24.dp)) {
+                Text(
+                    "🎉 Video berhasil diexport!",
+                    fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Mk.Ink
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Tersimpan di galeri folder Movies/Meowkit (${done.displayName})." +
+                        if (done.audioIncluded) " Musik template ikut."
+                        else " Tanpa musik.",
+                    fontSize = 13.sp, color = Mk.Muted
+                )
+                for (note in done.notes.distinct()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text("• $note", fontSize = 12.sp, color = Mk.Muted)
+                }
+                Spacer(Modifier.height(16.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    ShareChip("WhatsApp", Modifier.weight(1f)) {
+                        shareVideo(context, done.uri, "com.whatsapp") {
+                            error = "WhatsApp tidak terpasang di HP ini."
+                        }
+                    }
+                    ShareChip("Instagram", Modifier.weight(1f)) {
+                        shareVideo(context, done.uri, "com.instagram.android") {
+                            error = "Instagram tidak terpasang di HP ini."
+                        }
+                    }
+                    ShareChip("Lainnya", Modifier.weight(1f)) {
+                        shareVideo(context, done.uri, null) {
+                            error = "Tidak ada aplikasi untuk membagikan video."
+                        }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                MkButton(text = "Putar Video") {
+                    try {
+                        val intent = Intent(Intent.ACTION_VIEW).apply {
+                            setDataAndType(done.uri, "video/mp4")
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        context.startActivity(intent)
+                    } catch (e: ActivityNotFoundException) {
+                        error = "Tidak ada aplikasi pemutar video. Buka dari galeri Movies/Meowkit."
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                MkSecondaryButton(text = "Tutup") { showResult = false }
+            }
+        }
+    }
+
+    // ---- Info detail template (efek dll) ----
+    if (showInfo && plan != null) {
+        val currentPlan = plan!!
+        AlertDialog(
+            onDismissRequest = { showInfo = false },
+            containerColor = Mk.Bg,
+            title = { Text("Info template", fontWeight = FontWeight.Bold, color = Mk.Ink) },
+            text = {
+                Column {
+                        Text(currentPlan.modeLabel, fontWeight = FontWeight.Bold, color = Mk.Ink)
+                        Spacer(Modifier.height(6.dp))
+                        Text(currentPlan.modeDescription, fontSize = 13.sp, color = Mk.Muted)
+                        if (currentPlan.supportedEffects.isNotEmpty()) {
+                            Spacer(Modifier.height(10.dp))
+                            Text(
+                                "Efek yang ikut dirender (${currentPlan.supportedEffects.size}):",
+                                fontWeight = FontWeight.SemiBold, color = Mk.Ink, fontSize = 13.sp
+                            )
+                            Text(
+                                currentPlan.supportedEffects.joinToString(", "),
+                                fontSize = 12.sp, color = Mk.Muted
+                            )
+                        }
+                        val unsupported = (currentPlan.unsupported +
+                            (session?.notes ?: emptyList()) +
+                            (session?.runtimeNotes() ?: emptyList())).distinct()
+                        if (unsupported.isNotEmpty()) {
+                            Spacer(Modifier.height(10.dp))
+                            Text(
+                                "Belum ikut / catatan:",
+                                fontWeight = FontWeight.SemiBold, color = Mk.Ink, fontSize = 13.sp
+                            )
+                            Text(
+                                unsupported.joinToString("\n") { "• $it" },
+                                fontSize = 12.sp, color = Mk.Muted
+                            )
+                        }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showInfo = false }) {
+                    Text("Tutup", color = Mk.Ink, fontWeight = FontWeight.Bold)
+                }
+            }
+        )
+    }
+
+    // ---- Menu slot terisi ----
     if (slotMenu >= 0) {
         val index = slotMenu
         AlertDialog(
             onDismissRequest = { slotMenu = -1 },
-            title = { Text("Foto ${index + 1}") },
-            text = { Text("Mau diapakan foto di kotak ini?") },
+            containerColor = Mk.Bg,
+            title = { Text("Foto ${index + 1}", fontWeight = FontWeight.Bold, color = Mk.Ink) },
+            text = { Text("Mau diapakan foto di kotak ini?", color = Mk.Muted) },
             confirmButton = {
                 TextButton(onClick = {
                     slotMenu = -1
-                    pendingSlot = index
-                    singlePicker.launch(
-                        PickVisualMediaRequest(
-                            ActivityResultContracts.PickVisualMedia.ImageOnly
-                        )
-                    )
-                }) { Text("Ganti foto") }
+                    pickPhoto(index)
+                }) { Text("Ganti foto", color = Mk.Ink, fontWeight = FontWeight.Bold) }
             },
             dismissButton = {
                 Row {
@@ -654,7 +760,7 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
                         photos = photos.toMutableList().also { it[index] = null }
                         slotMenu = -1
                     }) { Text("Hapus", color = Mk.Danger) }
-                    TextButton(onClick = { slotMenu = -1 }) { Text("Batal") }
+                    TextButton(onClick = { slotMenu = -1 }) { Text("Batal", color = Mk.Muted) }
                 }
             }
         )
@@ -662,23 +768,57 @@ fun UseTemplateScreen(item: TemplateItem, onBack: () -> Unit) {
 }
 
 @Composable
-private fun SlotBox(
+private fun ShareChip(label: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(Mk.Surface)
+            .border(2.dp, Mk.Ink, RoundedCornerShape(14.dp))
+            .clickable { onClick() }
+            .padding(vertical = 12.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(label, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Mk.Ink)
+    }
+}
+
+private fun shareVideo(
+    context: android.content.Context,
+    uri: Uri,
+    targetPackage: String?,
+    onMissing: () -> Unit
+) {
+    try {
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "video/mp4"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (targetPackage != null) setPackage(targetPackage)
+        }
+        if (targetPackage == null) {
+            context.startActivity(Intent.createChooser(intent, "Bagikan video"))
+        } else {
+            context.startActivity(intent)
+        }
+    } catch (e: ActivityNotFoundException) {
+        onMissing()
+    }
+}
+
+@Composable
+private fun SlotStripBox(
     index: Int,
     uri: Uri?,
     enabled: Boolean,
-    modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
     Box(
-        modifier = modifier
-            .aspectRatio(3f / 4f)
+        modifier = Modifier
+            .width(76.dp)
+            .height(96.dp)
             .clip(RoundedCornerShape(14.dp))
             .background(if (uri == null) Mk.Surface else Mk.SurfaceMuted)
-            .border(
-                width = if (uri == null) 1.5.dp else 1.dp,
-                color = if (uri == null) Mk.Border else Mk.SurfaceMuted,
-                shape = RoundedCornerShape(14.dp)
-            )
+            .border(2.dp, Mk.Ink, RoundedCornerShape(14.dp))
             .clickable(enabled = enabled) { onClick() },
         contentAlignment = Alignment.Center
     ) {
@@ -689,77 +829,30 @@ private fun SlotBox(
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
             )
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(6.dp)
-            ) {
-                MkBadge("${index + 1}", dark = true)
-            }
         } else {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("+", fontSize = 26.sp, color = Mk.Accent, fontWeight = FontWeight.Bold)
-                Text(
-                    "Foto ${index + 1}",
-                    fontSize = 12.sp,
-                    color = Mk.Muted,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
+            Text("+", fontSize = 26.sp, color = Mk.Muted, fontWeight = FontWeight.Bold)
         }
-    }
-}
-
-/** Kartu jujur: mode render, efek yang didukung, dan yang belum. */
-@Composable
-private fun PlanCard(plan: RenderPlan?, session: RenderSession?) {
-    MkCard(modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.padding(14.dp)) {
-            if (plan == null) {
-                Text("Membaca info template…", color = Mk.Muted, fontSize = 13.sp)
-            } else {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    MkBadge(plan.modeLabel, accent = true)
-                    val (outW, outH) = outputSize(plan.width, plan.height)
-                    MkBadge("$outW×$outH")
-                    MkBadge(formatTimeLabel(plan.durationS))
-                    MkBadge(if (plan.audioUrl != null) "Ada musik" else "Tanpa musik")
-                }
-                Spacer(Modifier.height(8.dp))
-                Text(plan.modeDescription, color = Mk.Ink, fontSize = 13.sp)
-                if (plan.supportedEffects.isNotEmpty()) {
-                    Spacer(Modifier.height(10.dp))
-                    Text(
-                        "Efek template yang ikut dirender (${plan.supportedEffects.size}):",
-                        fontWeight = FontWeight.SemiBold,
-                        color = Mk.Ink,
-                        fontSize = 13.sp
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        plan.supportedEffects.joinToString(", "),
-                        color = Mk.Muted,
-                        fontSize = 12.sp
-                    )
-                }
-                val unsupported = plan.unsupported + (session?.notes ?: emptyList()) +
-                    (session?.runtimeNotes() ?: emptyList())
-                if (unsupported.isNotEmpty()) {
-                    Spacer(Modifier.height(10.dp))
-                    Text(
-                        "Belum ikut / catatan:",
-                        fontWeight = FontWeight.SemiBold,
-                        color = Mk.Ink,
-                        fontSize = 13.sp
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        unsupported.distinct().joinToString("\n") { "• $it" },
-                        color = Mk.Muted,
-                        fontSize = 12.sp
-                    )
-                }
-            }
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(5.dp)
+                .clip(RoundedCornerShape(7.dp))
+                .background(Mk.Ink)
+                .padding(horizontal = 6.dp, vertical = 1.dp)
+        ) {
+            Text("${index + 1}", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Mk.Accent)
+        }
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(5.dp)
+                .size(24.dp)
+                .clip(RoundedCornerShape(7.dp))
+                .background(Mk.Accent)
+                .border(1.5.dp, Mk.Ink, RoundedCornerShape(7.dp)),
+            contentAlignment = Alignment.Center
+        ) {
+            Text("✎", fontSize = 12.sp, color = Mk.Ink, fontWeight = FontWeight.Bold)
         }
     }
 }

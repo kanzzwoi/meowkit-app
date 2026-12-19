@@ -57,6 +57,7 @@ object VideoExporter {
     suspend fun export(
         context: Context,
         session: RenderSession,
+        settings: ExportSettings = ExportSettings.HD,
         onProgress: (percent: Int, stage: String) -> Unit
     ): ExportResult = withContext(Dispatchers.Default) {
         val item = session.item
@@ -85,23 +86,30 @@ object VideoExporter {
                 notes += "Template ini tidak punya musik yang bisa diambil, video tanpa suara."
             }
 
-            val (outW, outH) = outputSize(plan.width, plan.height)
+            val (outW, outH) = outputSizeFor(plan.width, plan.height, settings)
             val durationUs = (plan.durationS * 1_000_000).toLong()
                 .coerceIn(1_000_000L, 180_000_000L)
             // Render frame berjalan di thread GL sesi yang sama dengan
             // preview editor, jadi hasil export sama dengan preview.
             withContext(session.dispatcher) {
-                encodeVideo(session, outW, outH, durationUs, videoTemp) { percent ->
+                encodeVideo(session, outW, outH, durationUs, settings, videoTemp) { percent ->
                     onProgress(8 + percent * 77 / 100, "Merender video… $percent%")
                 }
             }
             notes += session.runtimeNotes()
 
             onProgress(88, "Menggabungkan musik…")
+            val audioStartUs = (plan.audioStartS * 1_000_000).toLong().coerceAtLeast(0L)
+            val audioTimelineUs =
+                (plan.audioTimelineStartS * 1_000_000).toLong().coerceAtLeast(0L)
             val audioIncluded = muxFinal(
-                videoTemp, audioFile, finalTemp, durationUs,
-                (plan.audioStartS * 1_000_000).toLong()
+                videoTemp, audioFile, finalTemp, durationUs, audioStartUs, audioTimelineUs
             ) { notes += it }
+            // Bukti akhir: file final benar-benar punya trek audio.
+            val verifiedAudio = audioIncluded && hasAudioTrack(finalTemp)
+            if (audioIncluded && !verifiedAudio) {
+                notes += "Musik gagal masuk ke file hasil, video tanpa suara."
+            }
             if (audioFile != null && !audioIncluded) {
                 notes += "Musik tidak bisa digabungkan di HP ini, video diexport tanpa suara."
             }
@@ -110,7 +118,7 @@ object VideoExporter {
             val displayName = "meowkit-${item.id}-$stamp.mp4"
             val uri = saveToGallery(context, finalTemp, displayName)
             onProgress(100, "Selesai")
-            ExportResult(uri, displayName, audioIncluded, notes)
+            ExportResult(uri, displayName, verifiedAudio, notes)
         } finally {
             videoTemp.delete()
             audioTemp.delete()
@@ -125,6 +133,7 @@ object VideoExporter {
         width: Int,
         height: Int,
         durationUs: Long,
+        settings: ExportSettings,
         outFile: File,
         onPercent: (Int) -> Unit
     ) {
@@ -133,8 +142,8 @@ object VideoExporter {
             MediaFormat.KEY_COLOR_FORMAT,
             MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
         )
-        format.setInteger(MediaFormat.KEY_BIT_RATE, videoBitrate(width, height, FPS))
-        format.setInteger(MediaFormat.KEY_FRAME_RATE, FPS)
+        format.setInteger(MediaFormat.KEY_BIT_RATE, (videoBitrate(width, height, settings.fps) * settings.bitrateScale).toInt())
+        format.setInteger(MediaFormat.KEY_FRAME_RATE, settings.fps)
         format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
 
         val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
@@ -183,11 +192,11 @@ object VideoExporter {
                 }
             }
 
-            val totalFrames = max(1, ceil(durationUs.toDouble() * FPS / 1_000_000.0).toInt())
+            val totalFrames = max(1, ceil(durationUs.toDouble() * settings.fps / 1_000_000.0).toInt())
             var lastPercent = -1
             for (frame in 0 until totalFrames) {
                 currentCoroutineContext().ensureActive()
-                val timeUs = frame.toLong() * 1_000_000L / FPS
+                val timeUs = frame.toLong() * 1_000_000L / settings.fps
                 drain(false)
                 session.renderFrameToSurface(timeUs, surface, width, height, timeUs * 1000L)
                 val percent = (frame + 1) * 100 / totalFrames
@@ -227,30 +236,21 @@ object VideoExporter {
         audioFile: File?,
         outFile: File,
         durationUs: Long,
-        audioOffsetUs: Long,
+        audioStartUs: Long,
+        audioTimelineUs: Long,
         onNote: (String) -> Unit
     ): Boolean {
         if (audioFile == null) {
-            copyInterleaved(videoFile, null, outFile, durationUs, 0L)
+            copyInterleaved(videoFile, null, outFile, durationUs, 0L, 0L)
             return false
         }
-        val mime = audioMimeOf(audioFile)
-        if (mime == MediaFormat.MIMETYPE_AUDIO_AAC) {
-            try {
-                copyInterleaved(videoFile, audioFile, outFile, durationUs, audioOffsetUs)
-                return true
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                outFile.delete()
-                onNote("Salin musik langsung gagal, dicoba ubah format musiknya…")
-            }
-        }
+        // Selalu transcode ke AAC-LC: audio template bisa berupa ADTS mentah
+        // atau HE-AACv2 yang diterima MediaMuxer tapi bisu di pemutar HP.
         // Transcode (MP3 dan kawan-kawan, atau AAC yang ditolak muxer).
         val transcoded = File(outFile.parentFile, "audio-aac-${System.currentTimeMillis()}.m4a")
         try {
-            transcodeAudioToAac(audioFile, transcoded, durationUs)
-            copyInterleaved(videoFile, transcoded, outFile, durationUs, audioOffsetUs)
+            transcodeAudioToAac(audioFile, transcoded, durationUs, audioStartUs)
+            copyInterleaved(videoFile, transcoded, outFile, durationUs, 0L, audioTimelineUs)
             return true
         } catch (e: CancellationException) {
             throw e
@@ -259,24 +259,8 @@ object VideoExporter {
         } finally {
             transcoded.delete()
         }
-        copyInterleaved(videoFile, null, outFile, durationUs, 0L)
+        copyInterleaved(videoFile, null, outFile, durationUs, 0L, 0L)
         return false
-    }
-
-    private fun audioMimeOf(file: File): String? {
-        val extractor = MediaExtractor()
-        try {
-            extractor.setDataSource(file.absolutePath)
-            for (i in 0 until extractor.trackCount) {
-                val mime = extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME)
-                if (mime != null && mime.startsWith("audio/")) return mime
-            }
-        } catch (e: Exception) {
-            return null
-        } finally {
-            extractor.release()
-        }
-        return null
     }
 
     /** Salin sample video (+audio AAC bila ada) ke MP4 final, interleaved by pts. */
@@ -285,7 +269,8 @@ object VideoExporter {
         audioFile: File?,
         outFile: File,
         durationUs: Long,
-        audioOffsetUs: Long
+        audioStartUs: Long,
+        audioTimelineUs: Long = 0L
     ) {
         val videoExtractor = MediaExtractor()
         val audioExtractor = if (audioFile != null) MediaExtractor() else null
@@ -315,6 +300,13 @@ object VideoExporter {
                 }
                 check(audioTrackIn >= 0) { "Track audio tidak ditemukan" }
                 audioExtractor.selectTrack(audioTrackIn)
+                // audioStartUs = posisi mulai di FILE MUSIK. Seek ke sana;
+                // PTS output dihitung dari titik itu (mulai 0 di timeline).
+                if (audioStartUs > 0) {
+                    audioExtractor.seekTo(
+                        audioStartUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC
+                    )
+                }
             }
 
             val muxerLocal = MediaMuxer(
@@ -337,7 +329,7 @@ object VideoExporter {
                 currentCoroutineContext().ensureActive()
                 val videoPts = if (videoDone) Long.MAX_VALUE else videoExtractor.sampleTime
                 val audioPts = if (audioDone) Long.MAX_VALUE
-                else audioExtractor!!.sampleTime + audioOffsetUs
+                else audioOutputPtsUs(audioExtractor!!.sampleTime, audioStartUs) + audioTimelineUs
                 if (videoPts < 0 && audioPts < 0) break
                 if (!videoDone && (audioDone || videoPts <= audioPts)) {
                     if (videoExtractor.sampleTime < 0) {
@@ -355,8 +347,13 @@ object VideoExporter {
                     videoExtractor.advance()
                 } else if (audioExtractor != null) {
                     val pts = audioExtractor.sampleTime
-                    if (pts < 0 || pts >= durationUs) {
+                    if (pts < 0 || pts >= audioStartUs + (durationUs - audioTimelineUs).coerceAtLeast(0L)) {
                         audioDone = true
+                        continue
+                    }
+                    if (pts < audioStartUs) {
+                        // Sample sebelum titik mulai musik (hasil seek sync).
+                        audioExtractor.advance()
                         continue
                     }
                     buffer.clear()
@@ -365,7 +362,7 @@ object VideoExporter {
                         audioDone = true
                         continue
                     }
-                    info.set(0, size, pts + audioOffsetUs, audioExtractor.sampleFlags)
+                    info.set(0, size, audioOutputPtsUs(pts, audioStartUs) + audioTimelineUs, audioExtractor.sampleFlags)
                     muxerLocal.writeSampleData(audioTrackOut, buffer, info)
                     audioExtractor.advance()
                 }
@@ -383,7 +380,7 @@ object VideoExporter {
     }
 
     /** Decode audio apa pun yang didukung HP -> encode AAC-LC -> file .m4a. */
-    private suspend fun transcodeAudioToAac(input: File, output: File, durationUs: Long) {
+    private suspend fun transcodeAudioToAac(input: File, output: File, durationUs: Long, audioStartUs: Long) {
         val extractor = MediaExtractor()
         var decoder: MediaCodec? = null
         var encoder: MediaCodec? = null
@@ -404,6 +401,13 @@ object VideoExporter {
             val formatIn = inputFormat
             check(trackIn >= 0 && formatIn != null) { "Track audio tidak ditemukan" }
             extractor.selectTrack(trackIn)
+            if (audioStartUs > 0) {
+                extractor.seekTo(audioStartUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                // Lewati sample sebelum titik mulai musik.
+                while (extractor.sampleTime in 0 until audioStartUs) {
+                    if (!extractor.advance()) break
+                }
+            }
             val mime = formatIn.getString(MediaFormat.KEY_MIME)!!
             val sampleRate = if (formatIn.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                 formatIn.getInteger(MediaFormat.KEY_SAMPLE_RATE)
@@ -457,7 +461,9 @@ object VideoExporter {
                     if (inIndex >= 0) {
                         val inBuffer = decoderLocal.getInputBuffer(inIndex)
                         val pts = extractor.sampleTime
-                        val size = if (inBuffer != null && pts in 0 until durationUs) {
+                        val size = if (inBuffer != null && pts >= audioStartUs &&
+                            pts < audioStartUs + durationUs
+                        ) {
                             extractor.readSampleData(inBuffer, 0)
                         } else {
                             -1
@@ -468,7 +474,7 @@ object VideoExporter {
                             )
                             inputEos = true
                         } else {
-                            decoderLocal.queueInputBuffer(inIndex, 0, size, pts, 0)
+                            decoderLocal.queueInputBuffer(inIndex, 0, size, audioOutputPtsUs(pts, audioStartUs), 0)
                             extractor.advance()
                         }
                     }
@@ -574,6 +580,23 @@ object VideoExporter {
             }
             extractor.release()
         }
+    }
+
+    /** Periksa file MP4 hasil benar-benar mengandung trek audio. */
+    private fun hasAudioTrack(file: File): Boolean {
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(file.absolutePath)
+            for (i in 0 until extractor.trackCount) {
+                val mime = extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME)
+                if (mime != null && mime.startsWith("audio/")) return true
+            }
+        } catch (e: Exception) {
+            return false
+        } finally {
+            extractor.release()
+        }
+        return false
     }
 
     // ------------------------------------------------------------------ simpan

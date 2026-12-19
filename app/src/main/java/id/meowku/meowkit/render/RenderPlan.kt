@@ -285,3 +285,48 @@ fun paramComponents(type: String): Int = when (type.lowercase()) {
     "mat4" -> 16
     else -> 1
 }
+
+/** Pilihan export seperti CapCut: resolusi mengikuti rasio template. */
+data class ExportSettings(
+    val label: String,
+    val maxLongSide: Int,
+    val maxShortSide: Int,
+    val fps: Int = 30,
+    val bitrateScale: Double = 1.0
+) {
+    companion object {
+        val HEMAT = ExportSettings("540p · hemat", 960, 540, 30, 0.7)
+        val HD = ExportSettings("720p · HD", 1280, 720, 30, 1.0)
+        val FULL_HD = ExportSettings("1080p · Full HD", 1920, 1080, 30, 1.35)
+        val ALL = listOf(HEMAT, HD, FULL_HD)
+    }
+}
+
+/** Ukuran output untuk [settings]; tidak upscale melewati ukuran scene. */
+fun outputSizeFor(sceneWidth: Int, sceneHeight: Int, settings: ExportSettings): Pair<Int, Int> {
+    val w = max(2, sceneWidth)
+    val h = max(2, sceneHeight)
+    var scale = min(settings.maxLongSide.toFloat() / max(w, h), settings.maxShortSide.toFloat() / min(w, h))
+    if (scale > 1f) scale = 1f
+    fun even(v: Float): Int {
+        val r = (v * scale).roundToInt()
+        val e = if (r % 2 == 0) r else r - 1
+        return max(144, e)
+    }
+    return even(w.toFloat()) to even(h.toFloat())
+}
+
+/** Perkiraan ukuran file export (MB) dari bitrate video+audio. */
+fun estimatedExportMb(width: Int, height: Int, settings: ExportSettings, durationS: Double): Double {
+    val videoBps = videoBitrate(width, height, settings.fps) * settings.bitrateScale
+    val audioBps = 128_000.0
+    return (videoBps + audioBps) * max(1.0, durationS) / 8.0 / 1_000_000.0
+}
+
+/** Rentang audio yang benar-benar ditulis ke MP4: [startUs, startUs+durationUs). */
+fun audioWindowContains(samplePtsUs: Long, startUs: Long, durationUs: Long): Boolean =
+    samplePtsUs >= startUs && samplePtsUs < startUs + durationUs
+
+/** PTS output audio: posisi di file musik dikurangi titik mulai musik. */
+fun audioOutputPtsUs(samplePtsUs: Long, startUs: Long): Long =
+    max(0L, samplePtsUs - startUs)

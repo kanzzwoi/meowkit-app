@@ -245,7 +245,8 @@ class RenderSession private constructor(
                     effectivePlan = SimplePlan(
                         durationS = plan.durationS, width = plan.width, height = plan.height,
                         slotCount = plan.slotCount, audioUrl = plan.audioUrl,
-                        audioStartS = plan.audioStartS, unsupported = plan.unsupported,
+                        audioStartS = plan.audioStartS, audioTimelineStartS = plan.audioTimelineStartS,
+                        unsupported = plan.unsupported,
                         slotStartsUs = plan.slotStartsUs,
                         reason = "Data gerakan template gagal diunduh."
                     )

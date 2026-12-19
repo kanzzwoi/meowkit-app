@@ -198,4 +198,28 @@ class RenderPlanTest {
         assertEquals(4, paramComponents("vec4"))
         assertEquals(16, paramComponents("mat4"))
     }
+
+    @Test
+    fun audioWindowAndPts() {
+        // Musik mulai di detik 30 file, video 19 detik:
+        // sample 29,9 dtk dibuang, 30 dtk jadi PTS 0, 49 dtk di luar jendela.
+        val start = 30_000_000L
+        val dur = 19_000_000L
+        assertEquals(false, audioWindowContains(29_900_000L, start, dur))
+        assertEquals(true, audioWindowContains(30_000_000L, start, dur))
+        assertEquals(true, audioWindowContains(48_900_000L, start, dur))
+        assertEquals(false, audioWindowContains(49_000_000L, start, dur))
+        assertEquals(0L, audioOutputPtsUs(30_000_000L, start))
+        assertEquals(5_000_000L, audioOutputPtsUs(35_000_000L, start))
+    }
+
+    @Test
+    fun exportSettingsSizes() {
+        assertEquals(720 to 1280, outputSizeFor(1080, 1920, ExportSettings.HD))
+        assertEquals(1080 to 1080, outputSizeFor(1080, 1080, ExportSettings.FULL_HD))
+        assertEquals(540 to 540, outputSizeFor(1080, 1080, ExportSettings.HEMAT))
+        // Tidak upscale melewati scene.
+        assertEquals(720 to 720, outputSizeFor(720, 720, ExportSettings.FULL_HD))
+        assertEquals(true, estimatedExportMb(720, 1280, ExportSettings.HD, 19.0) > 1.0)
+    }
 }

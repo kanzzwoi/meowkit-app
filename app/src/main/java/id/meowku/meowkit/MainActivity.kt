@@ -77,6 +77,7 @@ fun MeowkitApp() {
                     // jadi posisi scroll-nya persis seperti terakhir ditinggal.
                     TemplateScreen(
                         state = catalog,
+                        isActive = selected == null,
                         onOpenTemplate = { selected = it }
                     )
                     val current = selected
@@ -100,8 +101,8 @@ fun MeowkitApp() {
             }
         }
 
-        // Navigasi bawah modern: pil penanda tab aktif.
-        Row(
+        // Navigasi bawah; disembunyikan saat editor terbuka (satu layar penuh).
+        if (!(tab == 1 && usingTemplate)) Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(Mk.Surface)
@@ -134,7 +135,7 @@ private fun BottomTab(
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(999.dp))
-            .background(if (selected) Mk.AccentSoft else Mk.Surface)
+            .background(if (selected) Mk.Accent else Mk.Surface)
             .clickable { onClick() }
             .padding(vertical = 6.dp),
         contentAlignment = Alignment.Center
@@ -143,13 +144,13 @@ private fun BottomTab(
             Text(
                 icon,
                 fontSize = 17.sp,
-                color = if (selected) Mk.Accent else Mk.Muted,
+                color = Mk.Ink,
                 fontWeight = FontWeight.Bold
             )
             Text(
                 label,
                 fontSize = 12.sp,
-                color = if (selected) Mk.Accent else Mk.Muted,
+                color = Mk.Ink,
                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
             )
         }

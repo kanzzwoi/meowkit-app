@@ -31,6 +31,7 @@ sealed interface RenderPlan {
     val slotCount: Int
     val audioUrl: String?
     val audioStartS: Double
+    val audioTimelineStartS: Double
     val modeLabel: String
     val modeDescription: String
     val unsupported: List<String>
@@ -44,6 +45,7 @@ class AmPlan(
     override val slotCount: Int,
     override val audioUrl: String?,
     override val audioStartS: Double,
+    override val audioTimelineStartS: Double = 0.0,
     override val unsupported: List<String>,
     override val supportedEffects: List<String>,
     val fps: Int,
@@ -67,6 +69,7 @@ class SimplePlan(
     override val slotCount: Int,
     override val audioUrl: String?,
     override val audioStartS: Double,
+    override val audioTimelineStartS: Double = 0.0,
     override val unsupported: List<String>,
     val slotStartsUs: List<Long>,
     val reason: String
@@ -298,6 +301,7 @@ object TemplateJob {
 
         var audioUrl: String? = null
         var audioStartS = 0.0
+        var audioTimelineStartS = 0.0
         var extraAudio = false
         val audioArr = scene.optJSONArray("audio")
         if (audioArr != null && audioArr.length() > 0) {
@@ -305,7 +309,10 @@ object TemplateJob {
             val file = first?.optString("file", "") ?: ""
             if (file.isNotBlank()) {
                 audioUrl = amAssetUrl(item.id, file)
-                audioStartS = first?.optDouble("start", 0.0) ?: 0.0
+                // src = titik mulai di dalam file musik; start = titik
+                // mulai di timeline video. Keduanya beda, jangan tertukar.
+                audioStartS = first?.optDouble("src", 0.0) ?: 0.0
+                audioTimelineStartS = first?.optDouble("start", 0.0) ?: 0.0
             }
             extraAudio = audioArr.length() > 1
         }
@@ -350,6 +357,7 @@ object TemplateJob {
             return SimplePlan(
                 durationS = durationS, width = width, height = height,
                 slotCount = slotCount, audioUrl = audioUrl, audioStartS = audioStartS,
+                audioTimelineStartS = audioTimelineStartS,
                 unsupported = unsupported, slotStartsUs = slotStarts,
                 reason = "Layer foto template ini tidak terbaca, jadi dipakai mode sederhana."
             )
@@ -357,6 +365,7 @@ object TemplateJob {
         return AmPlan(
             durationS = durationS, width = width, height = height,
             slotCount = slotCount, audioUrl = audioUrl, audioStartS = audioStartS,
+                audioTimelineStartS = audioTimelineStartS,
             unsupported = unsupported,
             supportedEffects = ctx.supportedEffects.map { prettyEffectName(it) }.distinct(),
             fps = fps,
@@ -769,7 +778,7 @@ object TemplateJob {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 15_000
             readTimeout = 60_000
-            setRequestProperty("User-Agent", "MeowkitApp/0.3.0 (Android)")
+            setRequestProperty("User-Agent", "MeowkitApp/0.4.0 (Android)")
             setRequestProperty("Accept-Encoding", "identity")
         }
         try {
