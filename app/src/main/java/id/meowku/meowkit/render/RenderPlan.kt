@@ -52,13 +52,19 @@ data class TrackRef(val offset: Int, val stride: Int) {
     }
 }
 
-/** Kunci urutan gambar layer: z menaik, pinnedLast paling depan, indeks menurun. */
+/**
+ * Kunci urutan gambar layer: z menaik, pinnedLast paling depan,
+ * indeks menaik. Array layer job adalah belakang-ke-depan (terbukti
+ * template 295: foto slot indeks 0-58, embed teks 69, adjustment/
+ * watermark 71-74 paling akhir = paling depan). Menggambar indeks
+ * menurun membuat foto menutupi teks dan adjustment.
+ */
 data class LayerOrderKey(val pinnedLast: Boolean, val z: Int, val index: Int) :
     Comparable<LayerOrderKey> {
     override fun compareTo(other: LayerOrderKey): Int {
         if (pinnedLast != other.pinnedLast) return if (pinnedLast) 1 else -1
         if (z != other.z) return z.compareTo(other.z)
-        return other.index.compareTo(index)
+        return index.compareTo(other.index)
     }
 }
 
