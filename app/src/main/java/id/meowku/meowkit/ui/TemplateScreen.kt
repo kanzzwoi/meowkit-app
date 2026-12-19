@@ -370,6 +370,7 @@ color = Mk.Ink,
                 }
             }
             else -> {
+                Box(Modifier.fillMaxSize()) {
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(2),
                     state = state.gridState,
@@ -413,6 +414,39 @@ color = Mk.Ink,
                             )
                         }
                     }
+                }
+                // Tombol kecil panah ke atas: muncul setelah scroll jauh,
+                // ketuk = langsung balik ke paling atas katalog.
+                val showBackToTop by remember {
+                    derivedStateOf { state.gridState.firstVisibleItemIndex >= 8 }
+                }
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = showBackToTop,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 16.dp, bottom = 18.dp)
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(46.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Mk.Accent)
+                            .border(2.dp, Mk.Ink, RoundedCornerShape(14.dp))
+                            .clickable {
+                                scope.launch {
+                                    state.gridState.animateScrollToItem(0)
+                                }
+                            }
+                    ) {
+                        Text(
+                            "↑",
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Mk.Ink
+                        )
+                    }
+                }
                 }
             }
         }
