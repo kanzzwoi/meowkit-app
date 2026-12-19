@@ -351,7 +351,7 @@ class GlEngine(
         val bitmap = contentBitmap(backingW, backingH)
         val canvas = Canvas(bitmap)
         canvas.drawColor(android.graphics.Color.TRANSPARENT, android.graphics.PorterDuff.Mode.CLEAR)
-        drawLayerCanvas(canvas, layer, affine, od, backingW, backingH, photos, assetBitmaps)
+        drawLayerCanvas(canvas, layer, affine, od, backingW, backingH, photos, assetBitmaps, relFrame, tracks)
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, target.tex)
@@ -375,7 +375,9 @@ class GlEngine(
         backingW: Int,
         backingH: Int,
         photos: List<Bitmap>,
-        assetBitmaps: Map<String, Bitmap>
+        assetBitmaps: Map<String, Bitmap>,
+        relFrame: Int = 0,
+        tracks: FloatArray? = null
     ) {
         val sx = backingW / (1f + 2f * od)
         val sy = backingH / (1f + 2f * od)
@@ -403,8 +405,11 @@ class GlEngine(
             val glyphBitmap = liveText?.programBitmap(spec.programKey, spec.fillColor)
             if (glyphBitmap != null && spec.parts.isNotEmpty()) {
                 paint.style = Paint.Style.FILL
-                paint.alpha = 255
                 for (part in spec.parts) {
+                    // Animasi per potong dari parts.mb: alpha reveal
+                    // bergiliran, rotasi + offsetY (template 59).
+                    val anim = partAnimAt(part.mb, relFrame, tracks)
+                    if (anim.alpha <= 0.001f) continue
                     val src = Rect(
                         (part.tile[0] * glyphBitmap.width).roundToInt()
                             .coerceIn(0, glyphBitmap.width - 1),
@@ -416,6 +421,32 @@ class GlEngine(
                             .roundToInt().coerceIn(1, glyphBitmap.height)
                     )
                     if (src.width() <= 0 || src.height() <= 0) continue
+                    paint.alpha = (anim.alpha * 255).toInt().coerceIn(0, 255)
+                    // fc per potong: tint hanya bila bukan putih
+                    // (bitmap glyph sudah ditint fill layer).
+                    val fc = part.fc?.at(relFrame, tracks)
+                    paint.colorFilter = if (fc != null && fc.size >= 3 &&
+                        (fc[0] < 0.99f || fc[1] < 0.99f || fc[2] < 0.99f)
+                    ) {
+                        android.graphics.PorterDuffColorFilter(
+                            android.graphics.Color.argb(
+                                255,
+                                (fc[0] * 255).toInt().coerceIn(0, 255),
+                                (fc[1] * 255).toInt().coerceIn(0, 255),
+                                (fc[2] * 255).toInt().coerceIn(0, 255)
+                            ),
+                            android.graphics.PorterDuff.Mode.SRC_IN
+                        )
+                    } else null
+                    val cx = part.rect[0] + part.rect[2] / 2f
+                    val cy = part.rect[1] + part.rect[3] / 2f
+                    canvas.save()
+                    if (anim.offsetY != 0f) {
+                        canvas.translate(0f, anim.offsetY * part.rect[3])
+                    }
+                    if (anim.rotationDeg != 0f) {
+                        canvas.rotate(anim.rotationDeg, cx, cy)
+                    }
                     canvas.drawBitmap(
                         glyphBitmap, src,
                         RectF(
@@ -425,7 +456,10 @@ class GlEngine(
                         ),
                         paint
                     )
+                    canvas.restore()
                 }
+                paint.alpha = 255
+                paint.colorFilter = null
             } else if (glyphBitmap != null) {
                 paint.style = Paint.Style.FILL
                 paint.alpha = 255
