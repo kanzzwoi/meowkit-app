@@ -70,7 +70,13 @@ class LiveTextData private constructor(
                     if (x < 0 || x >= w) continue
                     val idx = glyph.offset + (row * glyph.w + col) * glyph.channels
                     if (idx < 0 || idx + glyph.channels > pixels.size) continue
-                    val pixel = if (glyph.channels >= 3) {
+                    // painted=false: glyph adalah MASK, alpha ada di
+                    // channel pertama (1 channel = nilai alpha; 3 channel
+                    // = merah alpha, hijau/biru nol, terbukti template
+                    // 295/357). Membacanya sebagai RGB opak menghasilkan
+                    // blok merah/hitam, bukan teks. painted=true baru
+                    // RGB asli dipakai apa adanya.
+                    val pixel = if (program.painted && glyph.channels >= 3) {
                         Color.argb(
                             255,
                             pixels[idx].toInt() and 0xFF,
