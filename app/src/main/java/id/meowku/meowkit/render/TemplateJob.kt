@@ -136,7 +136,14 @@ class AmEffect(
  * teks utuh, jadi menggambar program utuh ke box menghasilkan strip
  * gepeng yang tidak terbaca.
  */
-class TextPart(val tile: FloatArray, val rect: FloatArray)
+class TextPart(
+    val tile: FloatArray,
+    val rect: FloatArray,
+    // Track animasi per potong [rotasi, offsetY, alpha, 0]; null = statis.
+    val mb: ParamValue? = null,
+    // Warna isi per potong [r,g,b,a] konstan/track; null = fill layer.
+    val fc: ParamValue? = null
+)
 
 class TextSpec(
     val text: String,
@@ -194,6 +201,9 @@ class AmLayer(
                 e.params.values.any { it.needsTracks } ||
                     e.groups.any { it.on?.needsTracks == true || it.iters?.needsTracks == true }
             } ||
+            (textSpec?.parts?.any {
+                it.mb?.needsTracks == true || it.fc?.needsTracks == true
+            } == true) ||
             (embedScene?.layers?.any { it.needsTracks } == true) ||
             embedScene?.overdraw?.needsTracks == true
 }
@@ -590,7 +600,15 @@ object TemplateJob {
                         val p = partsArr.optJSONObject(i) ?: continue
                         val tile = rectOf(p.optJSONArray("tile")) ?: continue
                         val partRect = rectOf(p.optJSONArray("rect")) ?: continue
-                        parts += TextPart(tile, partRect)
+                        // mb: animasi per potong (alpha reveal/rotasi/
+                        // offset), fc: warna isi per potong. Keduanya
+                        // konstan atau track {t,s:4}. Tanpa mb teks
+                        // tampil penuh sekaligus seperti PNG ditempel.
+                        parts += TextPart(
+                            tile, partRect,
+                            mb = parseParamValue("vec4", p.opt("mb")),
+                            fc = parseParamValue("vec4", p.opt("fc"))
+                        )
                     }
                 }
                 return base(
