@@ -190,9 +190,10 @@ class GlEngine(
         GLES20.glViewport(0, 0, width, height)
         GLES20.glDisable(GLES20.GL_BLEND)
         drawBlit(screenProgram, target, cropRect(overdraw), 1f)
-        if (presentationTimeNs > 0L) {
-            EGLExt.eglPresentationTimeANDROID(display, windowSurface, presentationTimeNs)
-        }
+        // PTS eksplisit termasuk frame 0 (0 ns): tanpa ini sebagian
+        // encoder surface memakai waktu dinding swap pertama lalu
+        // membuang frame berikutnya yang PTS-nya jauh lebih kecil.
+        EGLExt.eglPresentationTimeANDROID(display, windowSurface, presentationTimeNs)
         check(EGL14.eglSwapBuffers(display, windowSurface)) { "eglSwapBuffers gagal" }
         makeCurrentPbuffer()
     }
