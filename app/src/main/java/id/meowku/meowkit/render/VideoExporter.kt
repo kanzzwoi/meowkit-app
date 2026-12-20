@@ -175,9 +175,11 @@ object VideoExporter {
                     }
                     stage = "menggabungkan musik"
                     onProgress(88, "Menggabungkan musik…")
-                    val audioProven = muxFinal(
+                    val muxOutcome = muxFinal(
                         videoTemp, audioTrackFiles, finalTemp, durationUs
-                    ) { notes += it }
+                    )
+                    notes += muxOutcome.diagnostics
+                    val audioProven = muxOutcome.proven
                     stage = "memverifikasi file hasil"
                     val probe = probeMp4(finalTemp)
                     val rejection = exportProbeRejection(
@@ -446,88 +448,149 @@ object VideoExporter {
 
     // ------------------------------------------------------------------ audio
 
+    data class MuxOutcome(val proven: Boolean, val diagnostics: List<String>)
+
     /**
      * Gabungkan video temp + audio ke file final.
-     * Urutan usaha: salin AAC apa adanya -> transcode ke AAC -> tanpa audio.
-     * Return true bila audio ikut.
+     *
+     * v0.6.11: akar 0 sampel audio adalah PTS negatif priming AAC
+     * (-46ms/-23ms musik template 59) yang dianggap akhir file di
+     * semua jalur. Sekarang sampel sebelum titik mulai dilewati.
+     * Urutan jalur dari [audioMuxPathOrder]: satu trek AAC-LC
+     * disalin apa adanya dulu (tanpa decode/encode), multi-track
+     * dicampur. Bukti musik = sampel audio tertulis di file final
+     * (+ peak campuran sebelum encode), tanpa decode ulang final.
+     * Diagnosis per jalur dicatat untuk Storage.
      */
     private suspend fun muxFinal(
         videoFile: File,
         audioTracks: List<Pair<AudioTrackSpec, File>>,
         outFile: File,
-        durationUs: Long,
-        onNote: (String) -> Unit
-    ): Boolean {
+        durationUs: Long
+    ): MuxOutcome {
         if (audioTracks.isEmpty()) {
             copyInterleaved(videoFile, null, outFile, durationUs, 0L, 0L)
-            return false
+            return MuxOutcome(false, emptyList())
         }
-        // Semua track musik di-decode, dicampur sesuai start/dur/src/
-        // volume (termasuk keyframe volume), lalu di-encode AAC-LC.
-        // Audio template bisa ADTS mentah/HE-AACv2 yang bisu di pemutar
-        // HP bila disalin apa adanya, jadi selalu transcode.
-        val transcoded = File(outFile.parentFile, "audio-aac-${System.currentTimeMillis()}.m4a")
-        try {
-            val mixed = mixAudioTracks(audioTracks, durationUs)
-            // Campuran bisu (decode gagal di HP ini) tidak boleh lolos
-            // sebagai "musik ikut": paksa jalur fallback di bawah.
-            check(pcmPeak(mixed) > 0.001f) { "Campuran musik bisu" }
-            encodePcmToAac(mixed, transcoded)
-            copyInterleaved(videoFile, transcoded, outFile, durationUs, 0L, 0L)
-            check(audioPeakLevel(outFile, durationUs) > 0.001f) {
-                "Hasil gabungan musik bisu"
+        val diagnostics = mutableListOf<String>()
+        val (firstSpec, firstFile) = audioTracks.first()
+        val order = audioMuxPathOrder(
+            trackCount = audioTracks.size,
+            singleTrackIsAacLc = audioTracks.size == 1 && isAacLc(firstFile),
+            hasVolumeKeyframes = audioTracks.any {
+                it.first.volumeKeyframes.isNotEmpty()
+            },
+            hasSpeedChange = audioTracks.any {
+                it.first.speed > 0 && it.first.speed != 1.0
             }
-            return true
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            outFile.delete()
-            onNote("Campuran musik gagal dibuat, dicoba track musik pertama saja.")
-        } finally {
-            transcoded.delete()
-        }
-        // Fallback jalur lama: track pertama saja.
-        val (spec, file) = audioTracks.first()
-        val fallback = File(outFile.parentFile, "audio-aac-${System.currentTimeMillis()}.m4a")
-        try {
-            val startUs = (spec.srcS * 1_000_000).toLong().coerceAtLeast(0L)
-            val timelineUs = (spec.startS * 1_000_000).toLong().coerceAtLeast(0L)
-            transcodeAudioToAac(file, fallback, durationUs, startUs)
-            copyInterleaved(videoFile, fallback, outFile, durationUs, 0L, timelineUs)
-            check(audioPeakLevel(outFile, durationUs) > 0.001f) {
-                "Hasil transcode musik bisu"
+        )
+        for (path in order) {
+            var stage = "menyiapkan"
+            val temp = File(
+                outFile.parentFile,
+                "audio-aac-${System.currentTimeMillis()}.m4a"
+            )
+            try {
+                val counts = when (path) {
+                    AudioMuxPath.DIRECT_AAC_COPY -> {
+                        stage = "mux salin trek AAC asli"
+                        copyInterleaved(
+                            videoFile, firstFile, outFile, durationUs,
+                            (firstSpec.srcS * 1_000_000).toLong()
+                                .coerceAtLeast(0L),
+                            (firstSpec.startS * 1_000_000).toLong()
+                                .coerceAtLeast(0L)
+                        )
+                    }
+                    AudioMuxPath.MIX_TRANSCODE -> {
+                        stage = "decode+campur musik"
+                        val mixed = mixAudioTracks(audioTracks, durationUs)
+                        val peak = pcmPeak(mixed)
+                        check(peak > 0.001f) {
+                            "campuran bisu (peak $peak, " +
+                                "${mixed.size / 2} frame PCM)"
+                        }
+                        stage = "encode AAC campuran"
+                        val encoded = encodePcmToAac(mixed, temp)
+                        check(encoded > 10) {
+                            "encoder AAC hanya $encoded sampel"
+                        }
+                        stage = "mux hasil campuran"
+                        copyInterleaved(
+                            videoFile, temp, outFile, durationUs, 0L, 0L
+                        )
+                    }
+                    AudioMuxPath.FIRST_TRACK_TRANSCODE -> {
+                        stage = "transcode trek pertama ke AAC"
+                        val encoded = transcodeAudioToAac(
+                            firstFile, temp, durationUs,
+                            (firstSpec.srcS * 1_000_000).toLong()
+                                .coerceAtLeast(0L)
+                        )
+                        check(encoded > 10) {
+                            "transcode hanya $encoded sampel"
+                        }
+                        stage = "mux hasil transcode"
+                        copyInterleaved(
+                            videoFile, temp, outFile, durationUs, 0L,
+                            (firstSpec.startS * 1_000_000).toLong()
+                                .coerceAtLeast(0L)
+                        )
+                    }
+                }
+                check(counts.audioSamples > 10) {
+                    "mux menulis ${counts.audioSamples} sampel audio " +
+                        "(${counts.videoSamples} sampel video)"
+                }
+                diagnostics += "Musik masuk lewat jalur ${path.label} " +
+                    "(${counts.audioSamples} sampel audio)."
+                return MuxOutcome(true, diagnostics)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                outFile.delete()
+                diagnostics += "Jalur ${path.label} gagal di tahap " +
+                    "$stage: ${e.message ?: e.javaClass.simpleName}."
+            } finally {
+                temp.delete()
             }
-            return true
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            outFile.delete()
-            onNote("Musik template tidak bisa digabungkan di HP ini, " +
-                "video diexport tanpa suara.")
-        } finally {
-            fallback.delete()
-        }
-        // Fallback terakhir sebelum tanpa suara: salin trek AAC
-        // musik apa adanya (tanpa decode/encode). Jalur ini yang
-        // menyelamatkan musik template 59 (AAC-LC di mp4) bila
-        // decoder/encoder HP sedang berebut codec dengan preview.
-        try {
-            val startUs = (spec.srcS * 1_000_000).toLong().coerceAtLeast(0L)
-            val timelineUs = (spec.startS * 1_000_000).toLong().coerceAtLeast(0L)
-            copyInterleaved(videoFile, file, outFile, durationUs, startUs, timelineUs)
-            val probe = probeMp4(outFile)
-            check(probe.audioSamples > 10) { "Salinan musik kosong" }
-            // Peak decode bisa gagal sesaat saat codec sibuk; sampel
-            // audio terbukti ada dan sumbernya file musik asli, jadi
-            // terima bila peak tidak terbukti bisu dari decode utuh.
-            return true
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            outFile.delete()
         }
         copyInterleaved(videoFile, null, outFile, durationUs, 0L, 0L)
-        return false
+        diagnostics += "Musik template tidak bisa digabungkan di HP " +
+            "ini, video diexport tanpa suara."
+        return MuxOutcome(false, diagnostics)
+    }
+
+    /** Trek audio file ini AAC-LC dengan csd-0, aman disalin ke muxer. */
+    private fun isAacLc(file: File): Boolean {
+        val extractor = MediaExtractor()
+        return try {
+            extractor.setDataSource(file.absolutePath)
+            var result = false
+            for (i in 0 until extractor.trackCount) {
+                val format = extractor.getTrackFormat(i)
+                val mime = format.getString(MediaFormat.KEY_MIME)
+                if (mime == MediaFormat.MIMETYPE_AUDIO_AAC) {
+                    val profile = if (format.containsKey(
+                            MediaFormat.KEY_AAC_PROFILE
+                        )
+                    ) {
+                        format.getInteger(MediaFormat.KEY_AAC_PROFILE)
+                    } else {
+                        MediaCodecInfo.CodecProfileLevel.AACObjectLC
+                    }
+                    result = profile ==
+                        MediaCodecInfo.CodecProfileLevel.AACObjectLC &&
+                        format.containsKey("csd-0")
+                    break
+                }
+            }
+            result
+        } catch (e: Exception) {
+            false
+        } finally {
+            extractor.release()
+        }
     }
 
     private val mixSampleRate = 44100
@@ -629,9 +692,14 @@ object VideoExporter {
             extractor.selectTrack(trackIn)
             if (srcUs > 0) {
                 extractor.seekTo(srcUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-                while (extractor.sampleTime in 0 until srcUs) {
-                    if (!extractor.advance()) break
-                }
+            }
+            // Sampel priming ber-PTS negatif / sebelum titik mulai
+            // dilewati, bukan dianggap akhir file.
+            while (audioSampleDecision(
+                    extractor.sampleTime, srcUs, durUs
+                ) == AudioSampleDecision.SKIP_BEFORE
+            ) {
+                if (!extractor.advance()) break
             }
             val mime = formatIn.getString(MediaFormat.KEY_MIME) ?: return null
             var inRate = if (formatIn.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
@@ -667,15 +735,16 @@ object VideoExporter {
                     if (inIndex >= 0) {
                         val inBuffer = decoderLocal.getInputBuffer(inIndex)
                         var pts = extractor.sampleTime
-                        // Sample sebelum titik mulai (hasil seek sync)
-                        // dilewati, BUKAN dianggap akhir file: menganggapnya
-                        // EOS membuat campuran bisu tanpa error.
-                        while (pts in 0 until srcUs) {
+                        while (audioSampleDecision(
+                                pts, srcUs, durUs
+                            ) == AudioSampleDecision.SKIP_BEFORE
+                        ) {
                             if (!extractor.advance()) break
                             pts = extractor.sampleTime
                         }
-                        val size = if (inBuffer != null && pts >= srcUs &&
-                            pts < srcUs + durUs
+                        val size = if (inBuffer != null &&
+                            audioSampleDecision(pts, srcUs, durUs) ==
+                            AudioSampleDecision.WRITE
                         ) {
                             extractor.readSampleData(inBuffer, 0)
                         } else {
@@ -771,8 +840,8 @@ object VideoExporter {
         }
     }
 
-    /** Encode PCM stereo float jadi AAC-LC .m4a. */
-    private suspend fun encodePcmToAac(pcm: FloatArray, output: File) {
+    /** Encode PCM stereo float jadi AAC-LC .m4a; return sampel tertulis. */
+    private suspend fun encodePcmToAac(pcm: FloatArray, output: File): Int {
         val format = MediaFormat.createAudioFormat(
             MediaFormat.MIMETYPE_AUDIO_AAC, mixSampleRate, 2
         )
@@ -793,6 +862,7 @@ object VideoExporter {
             muxer = muxerLocal
             var muxerStarted = false
             var trackOut = -1
+            var writtenSamples = 0
             val info = MediaCodec.BufferInfo()
             var framePos = 0
             val totalFrames = pcm.size / 2
@@ -861,6 +931,7 @@ object VideoExporter {
                                 buffer.position(info.offset)
                                 buffer.limit(info.offset + info.size)
                                 muxerLocal.writeSampleData(trackOut, buffer, info)
+                                writtenSamples++
                             }
                             if (info.flags and
                                 MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
@@ -875,6 +946,7 @@ object VideoExporter {
             }
             if (muxerStarted) muxerLocal.stop()
             check(muxerStarted) { "Encoder audio tidak menghasilkan data" }
+            return writtenSamples
         } finally {
             try {
                 encoder.stop()
@@ -888,6 +960,8 @@ object VideoExporter {
         }
     }
 
+    data class CopyCounts(val videoSamples: Int, val audioSamples: Int)
+
     /** Salin sample video (+audio AAC bila ada) ke MP4 final, interleaved by pts. */
     private suspend fun copyInterleaved(
         videoFile: File,
@@ -896,7 +970,7 @@ object VideoExporter {
         durationUs: Long,
         audioStartUs: Long,
         audioTimelineUs: Long = 0L
-    ) {
+    ): CopyCounts {
         val videoExtractor = MediaExtractor()
         val audioExtractor = if (audioFile != null) MediaExtractor() else null
         var muxer: MediaMuxer? = null
@@ -932,6 +1006,16 @@ object VideoExporter {
                         audioStartUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC
                     )
                 }
+                // Lewati priming PTS negatif / sampel sebelum titik
+                // mulai. Inilah akar 0 sampel audio v0.6.10: PTS
+                // negatif dianggap EOS sehingga audio langsung selesai.
+                while (audioSampleDecision(
+                        audioExtractor.sampleTime, audioStartUs,
+                        (durationUs - audioTimelineUs).coerceAtLeast(0L)
+                    ) == AudioSampleDecision.SKIP_BEFORE
+                ) {
+                    if (!audioExtractor.advance()) break
+                }
             }
 
             val muxerLocal = MediaMuxer(
@@ -950,6 +1034,8 @@ object VideoExporter {
             val info = MediaCodec.BufferInfo()
             var videoDone = false
             var audioDone = audioExtractor == null
+            var videoWritten = 0
+            var audioWritten = 0
             while (!videoDone || !audioDone) {
                 currentCoroutineContext().ensureActive()
                 val videoPts = if (videoDone) Long.MAX_VALUE else videoExtractor.sampleTime
@@ -969,17 +1055,23 @@ object VideoExporter {
                     }
                     info.set(0, size, videoExtractor.sampleTime, videoExtractor.sampleFlags)
                     muxerLocal.writeSampleData(videoTrackOut, buffer, info)
+                    videoWritten++
                     videoExtractor.advance()
                 } else if (audioExtractor != null) {
                     val pts = audioExtractor.sampleTime
-                    if (pts < 0 || pts >= audioStartUs + (durationUs - audioTimelineUs).coerceAtLeast(0L)) {
-                        audioDone = true
-                        continue
-                    }
-                    if (pts < audioStartUs) {
-                        // Sample sebelum titik mulai musik (hasil seek sync).
-                        audioExtractor.advance()
-                        continue
+                    when (audioSampleDecision(
+                        pts, audioStartUs,
+                        (durationUs - audioTimelineUs).coerceAtLeast(0L)
+                    )) {
+                        AudioSampleDecision.DONE -> {
+                            audioDone = true
+                            continue
+                        }
+                        AudioSampleDecision.SKIP_BEFORE -> {
+                            if (!audioExtractor.advance()) audioDone = true
+                            continue
+                        }
+                        AudioSampleDecision.WRITE -> Unit
                     }
                     buffer.clear()
                     val size = audioExtractor.readSampleData(buffer, 0)
@@ -989,10 +1081,12 @@ object VideoExporter {
                     }
                     info.set(0, size, audioOutputPtsUs(pts, audioStartUs) + audioTimelineUs, audioExtractor.sampleFlags)
                     muxerLocal.writeSampleData(audioTrackOut, buffer, info)
+                    audioWritten++
                     audioExtractor.advance()
                 }
             }
             muxerLocal.stop()
+            return CopyCounts(videoWritten, audioWritten)
         } finally {
             try {
                 muxer?.release()
@@ -1004,8 +1098,8 @@ object VideoExporter {
         }
     }
 
-    /** Decode audio apa pun yang didukung HP -> encode AAC-LC -> file .m4a. */
-    private suspend fun transcodeAudioToAac(input: File, output: File, durationUs: Long, audioStartUs: Long) {
+    /** Decode audio -> encode AAC-LC -> .m4a; return sampel tertulis. */
+    private suspend fun transcodeAudioToAac(input: File, output: File, durationUs: Long, audioStartUs: Long): Int {
         val extractor = MediaExtractor()
         var decoder: MediaCodec? = null
         var encoder: MediaCodec? = null
@@ -1028,10 +1122,12 @@ object VideoExporter {
             extractor.selectTrack(trackIn)
             if (audioStartUs > 0) {
                 extractor.seekTo(audioStartUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-                // Lewati sample sebelum titik mulai musik.
-                while (extractor.sampleTime in 0 until audioStartUs) {
-                    if (!extractor.advance()) break
-                }
+            }
+            while (audioSampleDecision(
+                    extractor.sampleTime, audioStartUs, durationUs
+                ) == AudioSampleDecision.SKIP_BEFORE
+            ) {
+                if (!extractor.advance()) break
             }
             val mime = formatIn.getString(MediaFormat.KEY_MIME)!!
             val sampleRate = if (formatIn.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
@@ -1072,6 +1168,7 @@ object VideoExporter {
             muxer = muxerLocal
             var muxerStarted = false
             var trackOut = -1
+            var writtenSamples = 0
 
             val decoderInfo = MediaCodec.BufferInfo()
             val encoderInfo = MediaCodec.BufferInfo()
@@ -1085,9 +1182,17 @@ object VideoExporter {
                     val inIndex = decoderLocal.dequeueInputBuffer(10_000)
                     if (inIndex >= 0) {
                         val inBuffer = decoderLocal.getInputBuffer(inIndex)
-                        val pts = extractor.sampleTime
-                        val size = if (inBuffer != null && pts >= audioStartUs &&
-                            pts < audioStartUs + durationUs
+                        var pts = extractor.sampleTime
+                        while (audioSampleDecision(
+                                pts, audioStartUs, durationUs
+                            ) == AudioSampleDecision.SKIP_BEFORE
+                        ) {
+                            if (!extractor.advance()) break
+                            pts = extractor.sampleTime
+                        }
+                        val size = if (inBuffer != null &&
+                            audioSampleDecision(pts, audioStartUs, durationUs) ==
+                            AudioSampleDecision.WRITE
                         ) {
                             extractor.readSampleData(inBuffer, 0)
                         } else {
@@ -1171,6 +1276,7 @@ object VideoExporter {
                                 buffer.position(encoderInfo.offset)
                                 buffer.limit(encoderInfo.offset + encoderInfo.size)
                                 muxerLocal.writeSampleData(trackOut, buffer, encoderInfo)
+                                writtenSamples++
                             }
                             if (encoderInfo.flags and
                                 MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
@@ -1185,6 +1291,7 @@ object VideoExporter {
             }
             if (muxerStarted) muxerLocal.stop()
             check(muxerStarted) { "Encoder audio tidak menghasilkan data" }
+            return writtenSamples
         } finally {
             try {
                 decoder?.stop()
@@ -1278,15 +1385,6 @@ object VideoExporter {
             if (a > peak) peak = a
         }
         return peak
-    }
-
-    /**
-     * Level puncak trek audio di file MP4/M4A hasil, di-decode ulang.
-     * 0 bila tidak ada trek / bisu / gagal decode.
-     */
-    private suspend fun audioPeakLevel(file: File, durationUs: Long): Float {
-        val pcm = decodeAudioSegment(file, 0L, durationUs) ?: return 0f
-        return pcmPeak(pcm)
     }
 
     // ------------------------------------------------------------------ simpan
