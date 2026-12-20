@@ -184,7 +184,7 @@ class TextSpec(
     // selamanya dan animasi teksnya membeku/salah.
     val programFiles: List<String> = emptyList(),
     val frameFile: IntArray? = null,
-    val gradient: GradientSpec? = null // gradient isi teks (1 layer katalog)
+    val gradient: GradientSpec? = null, // gradient isi teks (1 layer katalog)
     val parts: List<TextPart> = emptyList(),
     // Warna isi animasi (fillColor bisa track {t,s:4}); null = statis.
     val fillColorPv: ParamValue? = null
