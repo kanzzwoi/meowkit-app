@@ -569,3 +569,106 @@ fun exportAttemptSettings(user: ExportSettings): List<ExportSettings> {
     list += lightest
     return list.distinctBy { it.maxLongSide to it.fps }
 }
+
+/** Jalur frame masuk encoder video. */
+enum class EncoderInputMode(val label: String) {
+    SURFACE("surface"),
+    BYTE_BUFFER("byte-buffer YUV")
+}
+
+/** Satu percobaan export: setelan + jalur input encoder-nya. */
+data class ExportAttempt(
+    val settings: ExportSettings,
+    val mode: EncoderInputMode
+)
+
+/**
+ * Tangga percobaan v0.6.10. Diagnosis HP user: jalur surface hanya
+ * menghasilkan 1 sampel di 720p, 540p, dan 360p — menurunkan
+ * resolusi mengulang kegagalan yang sama. Percobaan pertama tetap
+ * surface setelan user; percobaan berikutnya pindah ke byte-buffer
+ * YUV (frame di-queue eksplisit dengan PTS, tanpa EGL window
+ * surface encoder) pada setelan lebih ringan.
+ */
+fun exportAttempts(user: ExportSettings): List<ExportAttempt> {
+    val lighter = ExportSettings("540p · ringan", 960, 540, 30, 0.7)
+    val lightest = ExportSettings("360p · paling ringan", 640, 360, 24, 0.6)
+    val byteFirst = if (user.maxLongSide > lighter.maxLongSide) lighter else user
+    return listOf(
+        ExportAttempt(user, EncoderInputMode.SURFACE),
+        ExportAttempt(byteFirst, EncoderInputMode.BYTE_BUFFER),
+        ExportAttempt(lightest, EncoderInputMode.BYTE_BUFFER)
+    ).distinctBy { Triple(it.settings.maxLongSide, it.settings.fps, it.mode) }
+}
+
+/** Presentation time frame export (ns), frame 0 = 0 eksplisit. */
+fun exportPresentationTimeNs(frame: Int, fps: Int): Long {
+    val safeFps = if (fps > 0) fps else 30
+    return frame.toLong() * 1_000_000_000L / safeFps
+}
+
+/** Sampel encoder yang dihitung frame nyata (bukan codec-config). */
+fun isCountableEncoderSample(flags: Int, size: Int): Boolean =
+    size > 0 && flags and 2 == 0 // BUFFER_FLAG_CODEC_CONFIG = 2
+
+/**
+ * Konversi piksel ARGB ke plane YUV420 (BT.601 limited range) untuk
+ * input byte-buffer MediaCodec COLOR_FormatYUV420Flexible. Stride
+ * dan pixelStride plane dihormati (NV12 pixelStride 2, I420 1).
+ * Kroma dirata-rata dari blok 2x2.
+ */
+fun argbToYuv420Planes(
+    pixels: IntArray,
+    width: Int,
+    height: Int,
+    yPlane: java.nio.ByteBuffer,
+    yRowStride: Int,
+    uPlane: java.nio.ByteBuffer,
+    uRowStride: Int,
+    uPixelStride: Int,
+    vPlane: java.nio.ByteBuffer,
+    vRowStride: Int,
+    vPixelStride: Int
+) {
+    fun clamp(v: Float): Int = v.toInt().coerceIn(0, 255)
+    for (y in 0 until height) {
+        val rowBase = y * width
+        val yBase = y * yRowStride
+        for (x in 0 until width) {
+            val p = pixels[rowBase + x]
+            val r = (p shr 16) and 0xFF
+            val g = (p shr 8) and 0xFF
+            val b = p and 0xFF
+            val yy = 16f + (65.481f * r + 128.553f * g + 24.966f * b) / 255f
+            yPlane.put(yBase + x, clamp(yy).toByte())
+        }
+    }
+    val chromaW = (width + 1) / 2
+    val chromaH = (height + 1) / 2
+    for (cy in 0 until chromaH) {
+        for (cx in 0 until chromaW) {
+            var rSum = 0
+            var gSum = 0
+            var bSum = 0
+            var count = 0
+            for (dy in 0..1) {
+                for (dx in 0..1) {
+                    val x = min(width - 1, cx * 2 + dx)
+                    val y = min(height - 1, cy * 2 + dy)
+                    val p = pixels[y * width + x]
+                    rSum += (p shr 16) and 0xFF
+                    gSum += (p shr 8) and 0xFF
+                    bSum += p and 0xFF
+                    count++
+                }
+            }
+            val r = rSum / count
+            val g = gSum / count
+            val b = bSum / count
+            val u = 128f + (-37.797f * r - 74.203f * g + 112f * b) / 255f
+            val v = 128f + (112f * r - 93.786f * g - 18.214f * b) / 255f
+            uPlane.put(cy * uRowStride + cx * uPixelStride, clamp(u).toByte())
+            vPlane.put(cy * vRowStride + cx * vPixelStride, clamp(v).toByte())
+        }
+    }
+}
