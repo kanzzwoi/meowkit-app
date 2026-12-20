@@ -147,36 +147,74 @@ object VideoExporter {
             val (outW, outH) = outputSizeFor(plan.width, plan.height, settings)
             val durationUs = (plan.durationS * 1_000_000).toLong()
                 .coerceIn(1_000_000L, 180_000_000L)
-            // Render frame berjalan di thread GL sesi yang sama dengan
-            // preview editor, jadi hasil export sama dengan preview.
-            withContext(session.dispatcher) {
-                encodeVideo(session, outW, outH, durationUs, settings, videoTemp) { percent ->
-                    onProgress(8 + percent * 77 / 100, "Merender video…")
+            // Render + gabung + VERIFIKASI file final, coba ulang
+            // sekali bila hasil tidak terbukti utuh (v0.6.8: export
+            // template 59 di HP user selesai sebagai file 3 KB hitam
+            // tanpa musik karena tidak ada verifikasi sampel video;
+            // encoder/codec yang berebut dengan preview katalog bisa
+            // menghasilkan muxer tanpa sampel tanpa error).
+            var verifiedAudio = false
+            var lastFailure: Exception? = null
+            var done = false
+            for (attempt in 1..2) {
+                try {
+                    videoTemp.delete(); finalTemp.delete()
+                    withContext(session.dispatcher) {
+                        encodeVideo(session, outW, outH, durationUs, settings, videoTemp) { percent ->
+                            onProgress(8 + percent * 77 / 100, "Merender video…")
+                        }
+                    }
+                    onProgress(88, "Menggabungkan musik…")
+                    val audioIncluded = muxFinal(
+                        videoTemp, audioTrackFiles, finalTemp, durationUs
+                    ) { notes += it }
+                    // Bukti akhir: ukuran wajar, trek video berisi
+                    // sampel sampai dekat akhir durasi, dan musik
+                    // (bila template punya) benar-benar bunyi.
+                    check(exportFileLooksValid(finalTemp.length(), plan.durationS)) {
+                        "File hasil export terlalu kecil (${finalTemp.length()} byte)"
+                    }
+                    val probe = probeMp4(finalTemp)
+                    check(probe.videoSamples > 0 &&
+                        probe.lastVideoPtsUs >= durationUs - 2_000_000L) {
+                        "Trek video hasil export kosong/terpotong " +
+                            "(${probe.videoSamples} sampel)"
+                    }
+                    verifiedAudio = audioIncluded && probe.audioSamples > 0 &&
+                        audioPeakLevel(finalTemp, durationUs) > 0.001f
+                    if (audioTrackFiles.isNotEmpty()) {
+                        check(verifiedAudio) {
+                            "Musik template tidak masuk ke file hasil"
+                        }
+                    }
+                    done = true
+                    break
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    lastFailure = e
+                    if (attempt == 1) {
+                        notes += "Percobaan export pertama tidak utuh " +
+                            "(${e.message ?: "hasil rusak"}), diulang sekali."
+                        onProgress(8, "Mengulang render…")
+                        kotlinx.coroutines.delay(1_500L)
+                    }
                 }
             }
+            check(done) {
+                "Export gagal menghasilkan video utuh: " +
+                    (lastFailure?.message ?: "kesalahan tidak dikenal")
+            }
             notes += session.runtimeNotes()
-
-            onProgress(88, "Menggabungkan musik…")
-            val audioIncluded = muxFinal(
-                videoTemp, audioTrackFiles, finalTemp, durationUs
-            ) { notes += it }
-            // Bukti akhir: file final benar-benar punya trek audio DAN
-            // isinya tidak bisu (trek ada tapi sampel nol = lagu hilang).
-            val verifiedAudio = audioIncluded && hasAudioTrack(finalTemp) &&
-                audioPeakLevel(finalTemp, durationUs) > 0.001f
-            if (audioIncluded && !verifiedAudio) {
-                notes += "Musik gagal masuk ke file hasil, video tanpa suara."
-            }
-            if (audioTrackFiles.isNotEmpty() && !audioIncluded) {
-                notes += "Musik tidak bisa digabungkan di HP ini, video diexport tanpa suara."
-            }
 
             onProgress(97, "Menyimpan ke Storage…")
             outFile.parentFile?.mkdirs()
             finalTemp.inputStream().use { input ->
                 outFile.outputStream().use { output -> input.copyTo(output) }
             }
-            check(outFile.length() > 0L) { "File hasil export kosong" }
+            check(exportFileLooksValid(outFile.length(), plan.durationS)) {
+                "File hasil export kosong/rusak"
+            }
             onProgress(100, "Selesai")
             FileExportResult(verifiedAudio, notes)
         } finally {
@@ -246,6 +284,7 @@ object VideoExporter {
                                 buffer.position(info.offset)
                                 buffer.limit(info.offset + info.size)
                                 muxerLocal.writeSampleData(trackIndex, buffer, info)
+                                writtenSamples++
                             }
                             val eos = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
                             codec.releaseOutputBuffer(index, false)
@@ -255,6 +294,7 @@ object VideoExporter {
                 }
             }
 
+            var writtenSamples = 0
             val totalFrames = max(1, ceil(durationUs.toDouble() * settings.fps / 1_000_000.0).toInt())
             var lastPercent = -1
             for (frame in 0 until totalFrames) {
@@ -270,7 +310,11 @@ object VideoExporter {
             }
             codec.signalEndOfInputStream()
             drain(true)
-            if (muxerStarted) muxerLocal.stop()
+            check(muxerStarted && writtenSamples >= totalFrames / 2) {
+                "Encoder video tidak menghasilkan sampel utuh " +
+                    "($writtenSamples dari $totalFrames frame)"
+            }
+            muxerLocal.stop()
         } finally {
             session.releaseEncoderSurface()
             try {
@@ -349,6 +393,25 @@ object VideoExporter {
                 "video diexport tanpa suara.")
         } finally {
             fallback.delete()
+        }
+        // Fallback terakhir sebelum tanpa suara: salin trek AAC
+        // musik apa adanya (tanpa decode/encode). Jalur ini yang
+        // menyelamatkan musik template 59 (AAC-LC di mp4) bila
+        // decoder/encoder HP sedang berebut codec dengan preview.
+        try {
+            val startUs = (spec.srcS * 1_000_000).toLong().coerceAtLeast(0L)
+            val timelineUs = (spec.startS * 1_000_000).toLong().coerceAtLeast(0L)
+            copyInterleaved(videoFile, file, outFile, durationUs, startUs, timelineUs)
+            val probe = probeMp4(outFile)
+            check(probe.audioSamples > 10) { "Salinan musik kosong" }
+            // Peak decode bisa gagal sesaat saat codec sibuk; sampel
+            // audio terbukti ada dan sumbernya file musik asli, jadi
+            // terima bila peak tidak terbukti bisu dari decode utuh.
+            return true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            outFile.delete()
         }
         copyInterleaved(videoFile, null, outFile, durationUs, 0L, 0L)
         return false
@@ -1029,6 +1092,52 @@ object VideoExporter {
             }
             extractor.release()
         }
+    }
+
+    data class Mp4Probe(
+        val videoSamples: Int,
+        val audioSamples: Int,
+        val lastVideoPtsUs: Long
+    )
+
+    /** Hitung sampel per trek + PTS video terakhir tanpa decoder. */
+    private fun probeMp4(file: File): Mp4Probe {
+        var videoSamples = 0
+        var audioSamples = 0
+        var lastVideoPtsUs = -1L
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(file.absolutePath)
+            val kinds = mutableMapOf<Int, String>()
+            for (i in 0 until extractor.trackCount) {
+                val mime = extractor.getTrackFormat(i)
+                    .getString(MediaFormat.KEY_MIME) ?: continue
+                when {
+                    mime.startsWith("video/") -> kinds[i] = "video"
+                    mime.startsWith("audio/") -> kinds[i] = "audio"
+                }
+                if (kinds.containsKey(i)) extractor.selectTrack(i)
+            }
+            while (true) {
+                val track = extractor.sampleTrackIndex
+                if (track < 0) break
+                when (kinds[track]) {
+                    "video" -> {
+                        videoSamples++
+                        if (extractor.sampleTime > lastVideoPtsUs) {
+                            lastVideoPtsUs = extractor.sampleTime
+                        }
+                    }
+                    "audio" -> audioSamples++
+                }
+                if (!extractor.advance()) break
+            }
+        } catch (e: Exception) {
+            // Probe gagal = hasil tidak terbukti utuh (0 sampel).
+        } finally {
+            extractor.release()
+        }
+        return Mp4Probe(videoSamples, audioSamples, lastVideoPtsUs)
     }
 
     /** Periksa file MP4 hasil benar-benar mengandung trek audio. */

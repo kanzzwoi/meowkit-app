@@ -61,8 +61,10 @@ import id.meowku.meowkit.data.TemplateApi
 import id.meowku.meowkit.data.TemplateItem
 import id.meowku.meowkit.render.nextCatalogOffset
 import id.meowku.meowkit.render.selectCatalogAutoplay
+import id.meowku.meowkit.render.RenderStatus
+import id.meowku.meowkit.storage.RenderStore
+import androidx.compose.runtime.collectAsState
 import id.meowku.meowkit.render.catalogHeaderCollapsed
-import id.meowku.meowkit.render.TemplateJob
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -101,13 +103,11 @@ class CatalogState {
 fun TemplateScreen(state: CatalogState, isActive: Boolean = true, onOpenTemplate: (TemplateItem) -> Unit) {
     val scope = rememberCoroutineScope()
 
-    // Katalog lazy per halaman (v0.6.7, riset loading templateviral):
-    // awal hanya halaman pertama, halaman berikutnya saat scroll
-    // mendekati bawah. Filter/pencarian memicu muat sisanya sampai
-    // tuntas supaya hasil saring tetap benar atas seluruh katalog
-    // dan label total akurat. Pagination mengikuti `next` sampai
-    // null (509 template, 9 halaman limit 60); halaman gagal
-    // diulang, bukan berhenti diam-diam (dulu terlihat mentok 300).
+    // Katalog tampil SEMUA (v0.6.8, koreksi user): metadata kartu
+    // ringan, jadi seluruh halaman dimuat mengikuti `next` sampai
+    // null (509+ template). Efek/font/aset baru dimuat saat masuk
+    // editor, bukan di katalog. Lazy per halaman v0.6.7 salah
+    // tangkap dan membuat katalog terlihat berhenti di 180.
     fun loadPages(maxPages: Int) {
         if (state.loading || state.nextOffset == null) return
         state.loading = true
@@ -161,29 +161,11 @@ fun TemplateScreen(state: CatalogState, isActive: Boolean = true, onOpenTemplate
         }
     }
 
-    // Halaman pertama saat katalog aktif; sisanya lazy saat scroll
-    // mendekati bawah atau saat filter/pencarian butuh katalog utuh.
-    LaunchedEffect(isActive) { if (isActive) loadPages(1) }
-    LaunchedEffect(state.filter, state.query, isActive, state.loading) {
-        if (isActive &&
-            (state.filter != TemplateFilter.SEMUA || state.query.isNotBlank())
-        ) {
-            loadPages(Int.MAX_VALUE)
-        }
-    }
-    val lastVisibleIndex by remember {
-        derivedStateOf {
-            state.gridState.layoutInfo.visibleItemsInfo
-                .maxOfOrNull { it.index } ?: 0
-        }
-    }
-    LaunchedEffect(lastVisibleIndex, isActive, state.loading, state.items.size) {
-        if (isActive && state.items.isNotEmpty() &&
-            lastVisibleIndex >= state.items.size - 12
-        ) {
-            loadPages(1)
-        }
-    }
+    // Muat SELURUH katalog metadata saat tab aktif; lanjutkan sisa
+    // halaman yang belum termuat setiap tab aktif lagi (mis. halaman
+    // gagal di tengah). Grid langsung bisa dipakai sejak halaman
+    // pertama tiba, label total akurat setelah tuntas.
+    LaunchedEffect(isActive) { if (isActive) loadPages(Int.MAX_VALUE) }
 
     val visible = state.items.filter { item ->
         (state.filter.app == null || item.app == state.filter.app) &&
@@ -222,28 +204,21 @@ fun TemplateScreen(state: CatalogState, isActive: Boolean = true, onOpenTemplate
     val scrolling by remember {
         derivedStateOf { state.gridState.isScrollInProgress }
     }
-    LaunchedEffect(visibleKeys, isActive, scrolling) {
+    // Saat render export berjalan, autoplay katalog berhenti total:
+    // 4 decoder preview + encoder export berebut codec di HP kelas
+    // realme C25 bisa membuat export kosong/rusak (v0.6.8).
+    val renderJobs by RenderStore.jobs.collectAsState()
+    val renderRunning = renderJobs.any { it.status == RenderStatus.RUNNING }
+    LaunchedEffect(visibleKeys, isActive, scrolling, renderRunning) {
         playingIds = when {
-            !isActive -> emptyList()
+            !isActive || renderRunning -> emptyList()
             scrolling -> playingIds.filter { it in visibleKeys }
-            else -> selectCatalogAutoplay(visibleKeys, isActive = true)
-        }
-    }
-    // Prefetch job satu kartu teratas yang berhenti terlihat
-    // (keunggulan atas templateviral yang tidak prefetch): hanya
-    // job-nya (±200 KB), bukan aset, dibatalkan otomatis saat
-    // scroll lanjut/pilihan berubah karena LaunchedEffect restart.
-    LaunchedEffect(playingIds, scrolling, isActive) {
-        if (!isActive || scrolling || playingIds.isEmpty()) {
-            return@LaunchedEffect
-        }
-        delay(700L)
-        val item = state.items.firstOrNull { it.id == playingIds.first() }
-            ?: return@LaunchedEffect
-        try {
-            TemplateJob.loadPlan(item)
-        } catch (e: Exception) {
-            // Prefetch gagal diam-diam; klik tetap memuat seperti biasa.
+            // Pilihan stabil: kartu yang sudah muter dan masih
+            // terlihat tidak diganti hanya karena urutan terlihat
+            // berubah (header menyusut, halaman baru tiba). Dulu
+            // player dibuat ulang dan preview mengulang dari awal
+            // tiap ±1 detik, terasa muter kecepetan.
+            else -> selectCatalogAutoplay(visibleKeys, isActive = true, current = playingIds)
         }
     }
     val headerCollapsed by remember {
@@ -452,7 +427,7 @@ color = Mk.Ink,
                             state.error = null
                             state.nextOffset = 0
                             state.pagesLoaded = 0
-                            loadPages(1)
+                            loadPages(Int.MAX_VALUE)
                         }
                     }
                 }
@@ -715,6 +690,9 @@ private fun CatalogPreview(item: TemplateItem) {
                 MediaItem.fromUri(if (useAv1) item.previewAv1Url else item.previewUrl)
             )
             repeatMode = ExoPlayer.REPEAT_MODE_ONE
+            // Kecepatan asli preview (satu putaran = durasi template),
+            // ditegaskan eksplisit supaya tidak ikut setelan lain.
+            setPlaybackSpeed(1f)
             volume = 0f
             prepare()
             playWhenReady = true

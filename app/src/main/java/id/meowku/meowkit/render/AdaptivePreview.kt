@@ -259,14 +259,32 @@ const val CATALOG_MAX_AUTOPLAY = 4
 fun selectCatalogAutoplay(
     visibleIds: List<String>,
     isActive: Boolean,
-    maxPlayers: Int = CATALOG_MAX_AUTOPLAY
+    maxPlayers: Int = CATALOG_MAX_AUTOPLAY,
+    current: List<String> = emptyList()
 ): List<String> {
     if (!isActive || visibleIds.isEmpty()) return emptyList()
     val cap = max(1, maxPlayers)
     val unique = visibleIds.distinct()
-    if (unique.size <= cap) return unique
-    val start = (unique.size - cap) / 2
-    return unique.subList(start, start + cap)
+    // Stabil (v0.6.8): pertahankan kartu yang sudah muter dan masih
+    // terlihat, isi sisa slot dari tengah area terlihat. Tanpa ini
+    // perubahan urutan terlihat membuat player dibuat ulang dan
+    // preview mengulang dari awal tiap ±1 detik (terasa kecepetan,
+    // keluhan user: harusnya 3-4 detikan, ini 1 detik).
+    val kept = current.filter { it in unique }.take(cap)
+    if (kept.size >= cap) return kept
+    val start = (unique.size - cap).coerceAtLeast(0) / 2
+    val preferred = unique.drop(start) + unique.take(start)
+    return kept + preferred.filter { it !in kept }.take(cap - kept.size)
+}
+
+/**
+ * Verifikasi file export final (v0.6.8): file 3 KB tanpa sampel
+ * video tidak boleh dinyatakan selesai. Ambang ukuran konservatif
+ * per detik durasi; sampel/durasi trek dicek terpisah dari file.
+ */
+fun exportFileLooksValid(sizeBytes: Long, durationS: Double): Boolean {
+    if (sizeBytes <= 0L || durationS <= 0.0) return false
+    return sizeBytes >= (durationS * 8_000).toLong().coerceAtLeast(50_000L)
 }
 
 /** Batas pengaman halaman katalog (bukan batas katalognya). */
