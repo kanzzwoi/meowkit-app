@@ -364,7 +364,7 @@ fun ExportSettings.withFps(fps: Int): ExportSettings =
 
 /** Jumlah frame export untuk durasi + fps tertentu. */
 fun exportFrameCount(durationUs: Long, fps: Int): Int {
-    val safeFps = if (fps in EXPORT_FPS_OPTIONS) fps else 30
+    val safeFps = if (fps in EXPORT_FPS_OPTIONS || fps == 24) fps else 30
     return max(1, ceil(durationUs.toDouble() * safeFps / 1_000_000.0).toInt())
 }
 
@@ -554,4 +554,18 @@ fun polyPointsAt(
         return tracks.copyOfRange(base, max(base, end))
     }
     return staticPoints ?: FloatArray(0)
+}
+
+/**
+ * Tangga setelan export v0.6.9: pilihan user dulu, lalu jalur yang
+ * benar-benar lebih ringan (540p, lalu 360p 24fps) supaya retry
+ * tidak mengulang kegagalan encoder yang sama di HP lemah.
+ */
+fun exportAttemptSettings(user: ExportSettings): List<ExportSettings> {
+    val lighter = ExportSettings("540p · ringan", 960, 540, 30, 0.7)
+    val lightest = ExportSettings("360p · paling ringan", 640, 360, 24, 0.6)
+    val list = mutableListOf(user)
+    if (user.maxLongSide > lighter.maxLongSide) list += lighter
+    list += lightest
+    return list.distinctBy { it.maxLongSide to it.fps }
 }

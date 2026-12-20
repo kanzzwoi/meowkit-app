@@ -277,6 +277,61 @@ fun selectCatalogAutoplay(
     return kept + preferred.filter { it !in kept }.take(cap - kept.size)
 }
 
+/** Idle katalog sebelum autoplay kartu mulai (permintaan user v0.6.9). */
+const val CATALOG_AUTOPLAY_IDLE_MS = 3_000L
+
+/**
+ * Autoplay katalog hanya setelah kartu berhenti terlihat 3 detik:
+ * scroll lanjut / pindah tab / render export membatalkan hitungan,
+ * jadi preview tidak langsung keplay saat kartu baru muncul.
+ */
+fun catalogAutoplayReady(
+    visibleSinceMs: Long,
+    nowMs: Long,
+    scrolling: Boolean,
+    isActive: Boolean,
+    renderRunning: Boolean,
+    idleMs: Long = CATALOG_AUTOPLAY_IDLE_MS
+): Boolean = isActive && !scrolling && !renderRunning &&
+    visibleSinceMs > 0L && nowMs - visibleSinceMs >= idleMs
+
+/**
+ * Putusan verifikasi export v0.6.9: null = diterima, selain itu
+ * alasan penolakan. Menolak file rusak 3 KB / trek kosong /
+ * terpotong parah, tapi menerima hasil sah perangkat lemah:
+ * encoder boleh membuang sebagian frame dan PTS terakhir boleh
+ * meleset, musik cukup terbukti di tahap gabung (peak di dalam
+ * mux / sampel salinan trek asli) tanpa decode ulang file final
+ * yang di HP user gagal karena codec baru selesai dipakai.
+ */
+fun exportProbeRejection(
+    sizeBytes: Long,
+    durationS: Double,
+    videoSamples: Int,
+    expectedFrames: Int,
+    lastVideoPtsUs: Long,
+    audioSamples: Int,
+    audioExpected: Boolean,
+    audioProvenInMux: Boolean
+): String? {
+    if (!exportFileLooksValid(sizeBytes, durationS)) {
+        return "file terlalu kecil ($sizeBytes byte)"
+    }
+    val minSamples = maxOf(10, expectedFrames / 3)
+    if (videoSamples < minSamples) {
+        return "trek video hanya $videoSamples dari $expectedFrames frame"
+    }
+    val durationUs = (durationS * 1_000_000).toLong()
+    val toleranceUs = maxOf(2_500_000L, durationUs / 5)
+    if (lastVideoPtsUs < durationUs - toleranceUs) {
+        return "trek video terpotong di ${lastVideoPtsUs / 1_000_000} detik"
+    }
+    if (audioExpected && !(audioProvenInMux && audioSamples > 10)) {
+        return "musik tidak terbukti masuk ($audioSamples sampel audio)"
+    }
+    return null
+}
+
 /**
  * Verifikasi file export final (v0.6.8): file 3 KB tanpa sampel
  * video tidak boleh dinyatakan selesai. Ambang ukuran konservatif

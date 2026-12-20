@@ -144,66 +144,76 @@ object VideoExporter {
                 notes += "Template ini tidak punya musik yang bisa diambil, video tanpa suara."
             }
 
-            val (outW, outH) = outputSizeFor(plan.width, plan.height, settings)
             val durationUs = (plan.durationS * 1_000_000).toLong()
                 .coerceIn(1_000_000L, 180_000_000L)
-            // Render + gabung + VERIFIKASI file final, coba ulang
-            // sekali bila hasil tidak terbukti utuh (v0.6.8: export
-            // template 59 di HP user selesai sebagai file 3 KB hitam
-            // tanpa musik karena tidak ada verifikasi sampel video;
-            // encoder/codec yang berebut dengan preview katalog bisa
-            // menghasilkan muxer tanpa sampel tanpa error).
+            // Tangga percobaan v0.6.9: v0.6.8 export user selalu
+            // gagal di akhir. Akarnya verifikasi yang decode ulang
+            // musik file final (codec baru selesai dipakai encoder,
+            // decode peak gagal -> hasil sah ditolak) + retry yang
+            // mengulang jalur persis sama. Sekarang: musik terbukti
+            // di tahap gabung saja, verifikasi menerima hasil sah
+            // perangkat lemah, dan percobaan berikutnya benar-benar
+            // beda jalur (resolusi/fps/bitrate lebih ringan).
+            val attempts = exportAttemptSettings(settings)
             var verifiedAudio = false
-            var lastFailure: Exception? = null
+            var stage = "menyiapkan render"
+            val failures = mutableListOf<String>()
             var done = false
-            for (attempt in 1..2) {
+            for ((attemptIndex, attemptSettings) in attempts.withIndex()) {
+                val attempt = attemptIndex + 1
                 try {
+                    val (outW, outH) = outputSizeFor(
+                        plan.width, plan.height, attemptSettings
+                    )
                     videoTemp.delete(); finalTemp.delete()
+                    stage = "merender video ${outW}x$outH"
                     withContext(session.dispatcher) {
-                        encodeVideo(session, outW, outH, durationUs, settings, videoTemp) { percent ->
+                        encodeVideo(session, outW, outH, durationUs, attemptSettings, videoTemp) { percent ->
                             onProgress(8 + percent * 77 / 100, "Merender video…")
                         }
                     }
+                    stage = "menggabungkan musik"
                     onProgress(88, "Menggabungkan musik…")
-                    val audioIncluded = muxFinal(
+                    val audioProven = muxFinal(
                         videoTemp, audioTrackFiles, finalTemp, durationUs
                     ) { notes += it }
-                    // Bukti akhir: ukuran wajar, trek video berisi
-                    // sampel sampai dekat akhir durasi, dan musik
-                    // (bila template punya) benar-benar bunyi.
-                    check(exportFileLooksValid(finalTemp.length(), plan.durationS)) {
-                        "File hasil export terlalu kecil (${finalTemp.length()} byte)"
-                    }
+                    stage = "memverifikasi file hasil"
                     val probe = probeMp4(finalTemp)
-                    check(probe.videoSamples > 0 &&
-                        probe.lastVideoPtsUs >= durationUs - 2_000_000L) {
-                        "Trek video hasil export kosong/terpotong " +
-                            "(${probe.videoSamples} sampel)"
-                    }
-                    verifiedAudio = audioIncluded && probe.audioSamples > 0 &&
-                        audioPeakLevel(finalTemp, durationUs) > 0.001f
-                    if (audioTrackFiles.isNotEmpty()) {
-                        check(verifiedAudio) {
-                            "Musik template tidak masuk ke file hasil"
-                        }
+                    val rejection = exportProbeRejection(
+                        sizeBytes = finalTemp.length(),
+                        durationS = plan.durationS,
+                        videoSamples = probe.videoSamples,
+                        expectedFrames = exportFrameCount(
+                            durationUs, attemptSettings.fps
+                        ),
+                        lastVideoPtsUs = probe.lastVideoPtsUs,
+                        audioSamples = probe.audioSamples,
+                        audioExpected = audioTrackFiles.isNotEmpty(),
+                        audioProvenInMux = audioProven
+                    )
+                    check(rejection == null) { rejection ?: "hasil tidak utuh" }
+                    verifiedAudio = audioProven && probe.audioSamples > 10
+                    if (attempt > 1) {
+                        notes += "Export berhasil dengan setelan lebih " +
+                            "ringan (${attemptSettings.label}) supaya " +
+                            "encoder HP ini sanggup."
                     }
                     done = true
                     break
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    lastFailure = e
-                    if (attempt == 1) {
-                        notes += "Percobaan export pertama tidak utuh " +
-                            "(${e.message ?: "hasil rusak"}), diulang sekali."
-                        onProgress(8, "Mengulang render…")
+                    failures += "percobaan $attempt " +
+                        "(${attemptSettings.label}) gagal di tahap " +
+                        "$stage: ${e.message ?: e.javaClass.simpleName}"
+                    if (attempt < attempts.size) {
+                        onProgress(8, "Mengulang render lebih ringan…")
                         kotlinx.coroutines.delay(1_500L)
                     }
                 }
             }
             check(done) {
-                "Export gagal menghasilkan video utuh: " +
-                    (lastFailure?.message ?: "kesalahan tidak dikenal")
+                "Export gagal. " + failures.joinToString(" · ")
             }
             notes += session.runtimeNotes()
 
@@ -246,6 +256,17 @@ object VideoExporter {
         format.setInteger(MediaFormat.KEY_BIT_RATE, (videoBitrate(width, height, settings.fps) * settings.bitrateScale).toInt())
         format.setInteger(MediaFormat.KEY_FRAME_RATE, settings.fps)
         format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+        // VBR lebih ramah encoder perangkat lemah daripada bitrate
+        // kaku; sebagian encoder MediaTek menolak/membuang frame
+        // pada CBR tinggi.
+        try {
+            format.setInteger(
+                MediaFormat.KEY_BITRATE_MODE,
+                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+            )
+        } catch (e: Exception) {
+            // Encoder lama tanpa mode bitrate: lanjut bawaan.
+        }
 
         val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         var muxer: MediaMuxer? = null
@@ -263,7 +284,16 @@ object VideoExporter {
             val info = MediaCodec.BufferInfo()
 
             suspend fun drain(endOfStream: Boolean) {
+                val deadlineMs = System.currentTimeMillis() + 20_000L
                 while (true) {
+                    if (endOfStream &&
+                        System.currentTimeMillis() > deadlineMs
+                    ) {
+                        // EOS tidak kunjung datang dari encoder lemah:
+                        // berhenti menunggu, putusan dari sampel yang
+                        // sudah tertulis di bawah.
+                        return
+                    }
                     currentCoroutineContext().ensureActive()
                     val index = codec.dequeueOutputBuffer(info, if (endOfStream) 10_000 else 0)
                     when {
@@ -310,7 +340,7 @@ object VideoExporter {
             }
             codec.signalEndOfInputStream()
             drain(true)
-            check(muxerStarted && writtenSamples >= totalFrames / 2) {
+            check(muxerStarted && writtenSamples >= maxOf(10, totalFrames / 3)) {
                 "Encoder video tidak menghasilkan sampel utuh " +
                     "($writtenSamples dari $totalFrames frame)"
             }

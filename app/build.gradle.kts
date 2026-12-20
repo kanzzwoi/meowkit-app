@@ -12,8 +12,8 @@ android {
         applicationId = "id.meowku.meowkit"
         minSdk = 24
         targetSdk = 34
-        versionCode = 18
-        versionName = "0.6.8"
+        versionCode = 19
+        versionName = "0.6.9"
     }
 
     signingConfigs {

@@ -60,6 +60,8 @@ import id.meowku.meowkit.R
 import id.meowku.meowkit.data.TemplateApi
 import id.meowku.meowkit.data.TemplateItem
 import id.meowku.meowkit.render.nextCatalogOffset
+import id.meowku.meowkit.render.CATALOG_AUTOPLAY_IDLE_MS
+import id.meowku.meowkit.render.catalogAutoplayReady
 import id.meowku.meowkit.render.selectCatalogAutoplay
 import id.meowku.meowkit.render.RenderStatus
 import id.meowku.meowkit.storage.RenderStore
@@ -209,16 +211,31 @@ fun TemplateScreen(state: CatalogState, isActive: Boolean = true, onOpenTemplate
     // realme C25 bisa membuat export kosong/rusak (v0.6.8).
     val renderJobs by RenderStore.jobs.collectAsState()
     val renderRunning = renderJobs.any { it.status == RenderStatus.RUNNING }
+    // v0.6.9 permintaan user: preview katalog menunggu kartu
+    // berhenti terlihat 3 detik, tidak langsung keplay. Scroll
+    // lanjut / kartu berubah membatalkan hitungan (efek restart).
+    // Pilihan stabil v0.6.8 dipertahankan setelah idle tercapai.
     LaunchedEffect(visibleKeys, isActive, scrolling, renderRunning) {
-        playingIds = when {
-            !isActive || renderRunning -> emptyList()
-            scrolling -> playingIds.filter { it in visibleKeys }
-            // Pilihan stabil: kartu yang sudah muter dan masih
-            // terlihat tidak diganti hanya karena urutan terlihat
-            // berubah (header menyusut, halaman baru tiba). Dulu
-            // player dibuat ulang dan preview mengulang dari awal
-            // tiap ±1 detik, terasa muter kecepetan.
-            else -> selectCatalogAutoplay(visibleKeys, isActive = true, current = playingIds)
+        when {
+            !isActive || renderRunning -> playingIds = emptyList()
+            scrolling -> playingIds = playingIds.filter { it in visibleKeys }
+            else -> {
+                val since = System.currentTimeMillis()
+                playingIds = playingIds.filter { it in visibleKeys }
+                kotlinx.coroutines.delay(CATALOG_AUTOPLAY_IDLE_MS)
+                if (catalogAutoplayReady(
+                        visibleSinceMs = since,
+                        nowMs = System.currentTimeMillis(),
+                        scrolling = false,
+                        isActive = true,
+                        renderRunning = false
+                    )
+                ) {
+                    playingIds = selectCatalogAutoplay(
+                        visibleKeys, isActive = true, current = playingIds
+                    )
+                }
+            }
         }
     }
     val headerCollapsed by remember {
