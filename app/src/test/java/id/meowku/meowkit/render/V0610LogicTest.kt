@@ -15,9 +15,10 @@ class V0610LogicTest {
         assertEquals(3, attempts.size)
         assertEquals(EncoderInputMode.SURFACE, attempts[0].mode)
         assertEquals(60, attempts[0].settings.fps)
-        // Percobaan berikutnya byte-buffer, bukan surface lebih kecil.
-        assertEquals(EncoderInputMode.BYTE_BUFFER, attempts[1].mode)
-        assertEquals(EncoderInputMode.BYTE_BUFFER, attempts[2].mode)
+        // v0.6.11: byte-buffer 0 sampel di HP user, dibuang dari
+        // tangga; percobaan berikutnya surface lebih ringan.
+        assertEquals(EncoderInputMode.SURFACE, attempts[1].mode)
+        assertEquals(EncoderInputMode.SURFACE, attempts[2].mode)
         assertTrue(attempts[1].settings.maxLongSide < attempts[0].settings.maxLongSide)
         assertEquals(24, attempts[2].settings.fps)
     }
