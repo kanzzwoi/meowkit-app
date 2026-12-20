@@ -50,6 +50,63 @@ class LiveTextData private constructor(
         return bitmap
     }
 
+    /**
+     * Bitmap program dengan isi gradient linear (kelas 1 layer
+     * katalog, template 306): warna per piksel diinterpolasi
+     * sepanjang sumbu start->end dalam fraksi ukuran program.
+     */
+    fun programBitmapGradient(
+        key: String?,
+        startColor: Int,
+        endColor: Int,
+        startX: Float,
+        startY: Float,
+        endX: Float,
+        endY: Float
+    ): Bitmap? {
+        if (key == null) return null
+        val cacheKey = "$key:grad:$startColor:$endColor:$startX:$startY:$endX:$endY"
+        if (bitmapCache.containsKey(cacheKey)) return bitmapCache[cacheKey]
+        val program = programs[key]
+        val bitmap = if (program == null) {
+            null
+        } else {
+            val mask = renderProgram(program, Color.WHITE)
+            if (mask == null) {
+                null
+            } else {
+                val w = mask.width
+                val h = mask.height
+                val out = IntArray(w * h)
+                val dx = endX - startX
+                val dy = endY - startY
+                val denom = (dx * dx + dy * dy).takeIf { it > 0f } ?: 1f
+                fun lerp(a: Int, b: Int, t: Float): Int =
+                    (a + (b - a) * t).toInt().coerceIn(0, 255)
+                for (y in 0 until h) {
+                    for (x in 0 until w) {
+                        val src = mask.getPixel(x, y)
+                        val a = Color.alpha(src)
+                        if (a == 0) continue
+                        val fx = if (w > 1) x.toFloat() / (w - 1) else 0f
+                        val fy = if (h > 1) y.toFloat() / (h - 1) else 0f
+                        val t = (((fx - startX) * dx + (fy - startY) * dy) /
+                            denom).coerceIn(0f, 1f)
+                        out[y * w + x] = Color.argb(
+                            a,
+                            lerp(Color.red(startColor), Color.red(endColor), t),
+                            lerp(Color.green(startColor), Color.green(endColor), t),
+                            lerp(Color.blue(startColor), Color.blue(endColor), t)
+                        )
+                    }
+                }
+                Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
+            }
+        }
+        bitmapCache[cacheKey] = bitmap
+        return bitmap
+    }
+
     private fun renderProgram(program: Program, fillColor: Int): Bitmap? {
         val w = program.width.coerceIn(1, 4096)
         val h = program.height.coerceIn(1, 4096)

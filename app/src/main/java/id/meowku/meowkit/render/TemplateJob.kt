@@ -177,12 +177,32 @@ class TextSpec(
     val layerWidthPx: Float = 0f, // acLayerSize: box anisotropik thd ini
     val layerHeightPx: Float = 0f,
     val programKey: String? = null, // kunci program glyph liveText (content.files[0])
+    val fontKey: String? = null, // font_key texts[]: font asli /api/t/{id}/font/{key}
+    // Mask teks teranimasi per frame (48 layer/20 template sensus
+    // v0.6.7): files banyak + frameFile memetakan frame relatif
+    // layer ke indeks file. Tanpa ini mask frame pertama dipakai
+    // selamanya dan animasi teksnya membeku/salah.
+    val programFiles: List<String> = emptyList(),
+    val frameFile: IntArray? = null,
+    val gradient: GradientSpec? = null // gradient isi teks (1 layer katalog)
     val parts: List<TextPart> = emptyList(),
     // Warna isi animasi (fillColor bisa track {t,s:4}); null = statis.
     val fillColorPv: ParamValue? = null
 ) {
     fun fillColorAt(relFrame: Int, tracks: FloatArray?): Int =
         fillColorPv?.let { colorFromVec4(it.at(relFrame, tracks)) } ?: fillColor
+
+    /** Program glyph frame ini (frameFile untuk mask teranimasi). */
+    fun programKeyAt(relFrame: Int): String? {
+        if (programFiles.isEmpty()) return programKey
+        val ff = frameFile
+        val idx = if (ff != null && ff.isNotEmpty()) {
+            ff[relFrame.coerceIn(0, ff.lastIndex)]
+        } else {
+            0
+        }
+        return programFiles[idx.coerceIn(0, programFiles.lastIndex)]
+    }
 }
 
 /** Warna vec4 [r,g,b,a] 0..1 -> ARGB. */
@@ -372,10 +392,32 @@ class GradientSpec(
 
 object TemplateJob {
 
+    // Cache plan per template (job) dalam sesi aplikasi, TTL
+    // 10 menit: prefetch kartu katalog yang berhenti terlihat
+    // membuat klik terasa instan, dan buka ulang template sama
+    // tidak mengunduh job lagi. Plan gagal (SimplePlan) tidak
+    // di-cache supaya percobaan berikutnya benar-benar mencoba.
+    private val planCache = mutableMapOf<String, Pair<Long, RenderPlan>>()
+
     suspend fun loadPlan(item: TemplateItem): RenderPlan = withContext(Dispatchers.IO) {
+        synchronized(planCache) {
+            val cached = planCache[item.id]
+            if (cached != null &&
+                System.currentTimeMillis() - cached.first < 600_000L
+            ) {
+                return@withContext cached.second
+            }
+        }
         try {
             val body = httpGetText("${TemplateItem.BASE}/api/t/${item.id}/job")
-            parsePlan(item, JSONObject(body))
+            parsePlan(item, JSONObject(body)).also { plan ->
+                if (plan !is SimplePlan) {
+                    synchronized(planCache) {
+                        planCache[item.id] =
+                            System.currentTimeMillis() to plan
+                    }
+                }
+            }
         } catch (e: Exception) {
             SimplePlan(
                 durationS = if (item.durationS > 0) item.durationS else 10.0,
@@ -479,7 +521,8 @@ object TemplateJob {
     private class ParseCtx(
         val slotAmKeys: List<String>,
         val textsById: Map<String, JSONObject>,
-        val shaderFiles: Map<String, String>
+        val shaderFiles: Map<String, String>,
+        val hasLiveText: Boolean = false
     ) {
         val supportedEffects = linkedSetOf<String>()
         val unsupportedEffects = linkedSetOf<String>()
@@ -567,7 +610,10 @@ object TemplateJob {
             }
         }
 
-        val ctx = ParseCtx(slotAmKeys, textsById, shaderFiles)
+        val ctx = ParseCtx(
+            slotAmKeys, textsById, shaderFiles,
+            hasLiveText = scene.optString("liveText", "").isNotBlank()
+        )
         if (audioUrl == null) ctx.features += "musik template (tidak ditemukan)"
 
         val rootObj = scene.optJSONObject("root")
@@ -848,16 +894,75 @@ object TemplateJob {
                     ctx.features += "teks template"
                     return null
                 }
+                // Layer teks kosong (1 di katalog, template 76):
+                // memang tidak menggambar apa pun, bukan kelas hilang.
+                if (content.optBoolean("empty", false)) return null
                 val entry = ctx.textsById[l.optString("id", "")]
                 val text = entry?.optString("text", "") ?: ""
                 // Layer teks per-huruf (parts) tidak ada di texts[], tapi
                 // program glyph-nya ada di liveText (content.files[0]).
                 // Jangan dibuang: itu 28% layer teks di sampel nyata.
-                val programKey = content.optJSONArray("files")
-                    ?.optString(0, "")?.ifBlank { null }
+                val programFiles = mutableListOf<String>()
+                val filesArr = content.optJSONArray("files")
+                if (filesArr != null) {
+                    for (i in 0 until filesArr.length()) {
+                        filesArr.optString(i, "").ifBlank { null }
+                            ?.let { programFiles += it }
+                    }
+                }
+                val programKey = programFiles.firstOrNull()
+                val frameFileArr = content.optJSONArray("frameFile")
+                val frameFile = if (frameFileArr != null &&
+                    frameFileArr.length() > 0
+                ) {
+                    IntArray(frameFileArr.length()) {
+                        frameFileArr.optInt(it, 0)
+                    }
+                } else {
+                    null
+                }
+                val gradientObj = content.optJSONObject("gradient")
+                val textGradient = gradientObj?.let { g ->
+                    val start = g.optJSONArray("start")
+                    val end = g.optJSONArray("end")
+                    GradientSpec(
+                        type = g.optString("type", "linear"),
+                        startX = start?.optDouble(0, 0.0)?.toFloat() ?: 0f,
+                        startY = start?.optDouble(1, 0.0)?.toFloat() ?: 0f,
+                        endX = end?.optDouble(0, 1.0)?.toFloat() ?: 1f,
+                        endY = end?.optDouble(1, 1.0)?.toFloat() ?: 1f,
+                        startColor = colorFromArray(
+                            g.optJSONArray("startColor")
+                        ) ?: Color.WHITE,
+                        endColor = colorFromArray(
+                            g.optJSONArray("endColor")
+                        ) ?: Color.WHITE
+                    )
+                }
                 if (text.isBlank() && programKey == null) {
                     ctx.features += "teks template"
                     return null
+                }
+                // Label jujur kelas font (v0.6.7): glyph asli hanya
+                // ada bila template membawa data liveText dan layer
+                // punya program-nya. Di luar itu teks digambar ulang
+                // font bawaan dan bisa terasa aneh — sebutkan di
+                // Detail, jangan diam-diam.
+                val fontName = entry?.optString("font_name", "") ?: ""
+                val fontKey = entry?.optString("font_key", "")
+                    ?.ifBlank { null }
+                if (programKey != null && !ctx.hasLiveText) {
+                    ctx.features +=
+                        "font asli teks (data glyph tidak dibawa template)"
+                } else if (programKey == null && fontKey == null &&
+                    fontName.isNotBlank() &&
+                    fontName.lowercase() !in setOf(
+                        "helvetica", "arial", "roboto", "sans-serif",
+                        "default"
+                    )
+                ) {
+                    ctx.features +=
+                        "font asli teks $fontName (digambar font bawaan)"
                 }
                 fun rectOf(arr: org.json.JSONArray?): FloatArray? {
                     if (arr == null || arr.length() < 4) return null
@@ -897,7 +1002,7 @@ object TemplateJob {
                     textSpec = TextSpec(
                         text = text,
                         align = entry?.optString("align", "center") ?: "center",
-                        fontName = entry?.optString("font_name", "") ?: "",
+                        fontName = fontName,
                         fillColor = fill ?: Color.WHITE,
                         strokeColor = stroke ?: Color.TRANSPARENT,
                         box = box,
@@ -905,6 +1010,10 @@ object TemplateJob {
                         layerWidthPx = layerSize?.getOrNull(0) ?: 0f,
                         layerHeightPx = layerSize?.getOrNull(1) ?: 0f,
                         programKey = programKey,
+                        fontKey = fontKey,
+                        programFiles = programFiles,
+                        frameFile = frameFile,
+                        gradient = textGradient,
                         parts = parts,
                         fillColorPv = parseParamValue(
                             "vec4", content.opt("fillColor")
@@ -1199,6 +1308,56 @@ object TemplateJob {
         }
         walk(scene)
         return out.toList()
+    }
+
+    /**
+     * Semua kunci program glyph teks (content.files[0]) di scene,
+     * termasuk embed dan clips. Dipakai memverifikasi data liveText
+     * yang terunduh benar-benar memuat glyph semua layer teks;
+     * program yang hilang = teks itu hilang/font bawaan, harus
+     * dilabeli, bukan diam-diam (keluhan user 20 Des 2026).
+     */
+    fun collectTextProgramKeys(scene: AmScene): List<String> {
+        val out = linkedSetOf<String>()
+        fun walk(s: AmScene) {
+            for (layer in s.layers) {
+                layer.textSpec?.let { spec ->
+                    if (spec.programFiles.isNotEmpty()) {
+                        out += spec.programFiles
+                    } else {
+                        spec.programKey?.let { out += it }
+                    }
+                }
+                layer.embedScene?.let { walk(it) }
+                for (clip in layer.clips) walk(AmScene(2, 2, 0, null, listOf(clip)))
+            }
+        }
+        walk(scene)
+        return out.toList()
+    }
+
+    /** Semua font_key teks di scene (font asli per template). */
+    fun collectFontKeys(scene: AmScene): List<String> {
+        val out = linkedSetOf<String>()
+        fun walk(s: AmScene) {
+            for (layer in s.layers) {
+                layer.textSpec?.fontKey?.let { out += it }
+                layer.embedScene?.let { walk(it) }
+                for (clip in layer.clips) walk(AmScene(2, 2, 0, null, listOf(clip)))
+            }
+        }
+        walk(scene)
+        return out.toList()
+    }
+
+    /** True bila scene punya layer teks di mana pun (termasuk embed). */
+    fun hasTextLayers(scene: AmScene): Boolean {
+        fun walk(s: AmScene): Boolean = s.layers.any { layer ->
+            layer.kind == LayerKind.TEXT ||
+                (layer.embedScene?.let { walk(it) } == true) ||
+                layer.clips.any { it.kind == LayerKind.TEXT }
+        }
+        return walk(scene)
     }
 
     /** Unduh tracks.bin.gz dan decode Float32 little-endian. */

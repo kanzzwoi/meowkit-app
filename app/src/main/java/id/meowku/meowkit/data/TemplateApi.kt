@@ -332,15 +332,38 @@ object TemplateApi {
                     "Template dari link itu tidak bisa diimpor. " +
                         "Periksa link-nya, pastikan template-nya masih publik, lalu coba lagi."
                 )
-                else -> onStep(
-                    when (poll.optString("step")) {
-                        "Reading the project" -> "Membaca proyek template…"
-                        "Building template", "Preparing template" -> "Menyiapkan template…"
-                        "Checking fonts" -> "Memeriksa font…"
-                        "Importing template" -> "Mengimpor template…"
-                        else -> "Memproses template… antre sebentar ya"
+                else -> {
+                    // Tampilkan antrean + tahap server apa adanya
+                    // (queued/building + step), bukan spinner buta.
+                    val status = poll.optString("status")
+                    val queuePos = listOf(
+                        "queue_position", "queuePosition", "position",
+                        "queue", "ahead"
+                    ).firstNotNullOfOrNull { key ->
+                        poll.optInt(key, -1).takeIf { it >= 0 }
                     }
-                )
+                    val stepLabel = when (poll.optString("step")) {
+                        "Fetching template", "Downloading template" ->
+                            "Mengambil template…"
+                        "Reading the project" -> "Membaca proyek template…"
+                        "Building template", "Preparing template" ->
+                            "Menyiapkan template…"
+                        "Checking fonts" -> "Memeriksa font…"
+                        "Compiling effects" -> "Mengompilasi efek…"
+                        "Importing template" -> "Mengimpor template…"
+                        else -> poll.optString("step")
+                            .ifBlank { "Memproses template…" }
+                    }
+                    onStep(
+                        when {
+                            status == "queued" && queuePos != null ->
+                                "Antre di server (posisi $queuePos)…"
+                            status == "queued" -> "Antre di server…"
+                            queuePos != null -> "$stepLabel (antre $queuePos)"
+                            else -> stepLabel
+                        }
+                    )
+                }
             }
         }
         throw IllegalStateException(

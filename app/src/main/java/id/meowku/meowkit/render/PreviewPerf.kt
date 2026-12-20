@@ -126,3 +126,13 @@ fun unionRect(a: PixelRect, b: PixelRect): PixelRect {
     val y1 = max(a.y + a.h, b.y + b.h)
     return PixelRect(x0, y0, x1 - x0, y1 - y0)
 }
+
+/**
+ * Demand-rect hanya aman untuk layer shape (v0.6.7). Layer teks
+ * dan embed (yang bisa berisi teks) selalu diraster/dikomposit
+ * penuh: isi teks bisa menjalar keluar kotak unit layer (parts
+ * offset/rotasi, stroke, glow), dan memotongnya dengan rect
+ * perkiraan menghilangkan huruf (keluhan user template 59).
+ */
+fun demandRectAllowedForKind(kind: LayerKind): Boolean =
+    kind == LayerKind.SHAPE

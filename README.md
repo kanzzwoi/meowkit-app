@@ -1,11 +1,35 @@
 # Meowkit (Android)
 
-Aplikasi Android Meowkit v0.6.6 — Kotlin + Jetpack Compose, package `id.meowku.meowkit`.
+Aplikasi Android Meowkit v0.6.7 — Kotlin + Jetpack Compose, package `id.meowku.meowkit`.
 
-Unduh APK: lihat halaman **Releases** repo ini (`meowkit-v0.6.6.apk`), lalu install di HP.
+Unduh APK: lihat halaman **Releases** repo ini (`meowkit-v0.6.7.apk`), lalu install di HP.
 Kalau Android minta izin "install dari sumber tidak dikenal", izinkan untuk browser/file manager yang kamu pakai membuka APK-nya.
 Pengguna v0.2.1/v0.2.2 bisa langsung install menimpa; pengguna v0.2.0 (debug key) harus uninstall dulu.
 
+
+## v0.6.7
+
+- **Kelas teks diperbaiki untuk semua template:** layer teks/embed
+  tidak lagi kena potong demand-rect v0.6.6; data glyph liveText
+  diunduh duluan + retry 3x dan kegagalannya tidak ter-cache
+  (dulu teks per-huruf bisa hilang total, font jatuh ke bawaan);
+  font asli per `font_key` dimuat sebagai fallback (cache disk
+  LRU ~100 MB); kelas font yang tidak tersedia dilabeli di Detail
+  + baris info editor; mask teks teranimasi `frameFile`
+  (48 layer/20 template), stroke teks (84 layer/17 template),
+  dan gradient isi teks kini dirender. Audit 509 template:
+  96 template AM berteks, 1.183 layer teks, 91 `font_key`,
+  290 layer per-huruf tanpa font_key (glyph satu-satunya
+  sumber font benar), 1 template CapCut berteks.
+- **Resolusi preview editor kembali ke v0.6.5** (540 → 360 → 270,
+  ambang adaptif v0.6.5) atas permintaan user; hemat per frame
+  v0.6.6 (TextureView langsung, skip efek identitas, demand-rect
+  shape, shader saat loading, frame pause tajam) tetap.
+- **Loading lebih ringan:** katalog lazy per halaman saat scroll
+  (filter/pencarian memuat katalog utuh, label total akurat),
+  prefetch job satu kartu berhenti terlihat, loading editor
+  bertahap poster cover + tahap, import menampilkan antrean +
+  tahap server.
 
 ## v0.6.6
 

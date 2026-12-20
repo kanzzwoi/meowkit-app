@@ -58,6 +58,8 @@ import kotlin.math.roundToInt
 class GlEngine(
     private val shaderSources: Map<String, String>,
     private val liveText: LiveTextData? = null,
+    // Font asli template per font_key (fallback bila glyph tidak ada).
+    private val typefaces: Map<String, Typeface> = emptyMap(),
     // Frame video bawaan template: (file, waktuMs) -> bitmap.
     private val videoFrameProvider: ((String, Int) -> Bitmap?)? = null
 ) {
@@ -430,7 +432,15 @@ class GlEngine(
             // yang bisa berubah. Hanya aman bila efek tidak menyebar
             // keluar rect isi dan blending tidak mengubah comp di
             // luar isi (mask/exclude mengubah, jadi tanpa scissor).
-            val demand = if (layer.blendShaderKey == null &&
+            // v0.6.7: layer teks dan embed (yang bisa berisi teks)
+            // tidak pernah kena scissor demand-rect. Isi teks bisa
+            // menjalar keluar kotak unit layer (parts offset/rotasi,
+            // stroke, glow), dan keluhan user 20 Des 2026 teks
+            // hilang sebagian di template 59 menunjukkan kelas ini
+            // tidak aman dipotong rect perkiraan. Hemat demand-rect
+            // tetap berlaku untuk shape, mayoritas layer.
+            val demand = if (demandRectAllowedForKind(layer.kind) &&
+                layer.blendShaderKey == null &&
                 layer.blending !in setOf("mask", "exclude") &&
                 layer.copies == null && layer.clips.isEmpty() &&
                 effectsKeepDemand(layer, relFrame, tracks)
@@ -692,8 +702,12 @@ class GlEngine(
         // lagi meng-upload bitmap seukuran backing penuh tiap frame);
         // target sudah di-clear transparan, di luar rect tetap kosong.
         val demand = demandRectFor(affine, od, backingW, backingH)
-        if (demand.isEmpty) return target
-        val useDemand = demandRectWorthwhile(demand, backingW, backingH)
+        if (demand.isEmpty && layer.kind != LayerKind.TEXT) return target
+        // Teks selalu diraster + di-upload penuh (v0.6.7, lihat
+        // catatan scissor di renderScene): clip demand bisa
+        // memotong huruf yang keluar kotak unit layer.
+        val useDemand = demandRectAllowedForKind(layer.kind) &&
+            demandRectWorthwhile(demand, backingW, backingH)
         val bitmap = contentBitmap(backingW, backingH)
         val canvas = Canvas(bitmap)
         // Bitmap terbalik vertikal terhadap scene: rect scene
@@ -775,18 +789,38 @@ class GlEngine(
             // program blok digambar pas ke box layer; program strip
             // per-huruf (parts) dipotong per tile lalu ditaruh ke rect
             // masing-masing di layer (template 295/357/59).
-            val animatedFill = spec.fillColorPv?.track != null
-            val glyphBitmap = liveText?.programBitmap(
-                spec.programKey,
-                if (animatedFill) android.graphics.Color.WHITE
-                else spec.fillColorAt(relFrame, tracks)
-            )
+            val animatedFill = spec.fillColorPv?.track != null &&
+                spec.gradient == null
+            // Mask teranimasi per frame: program frame ini, bukan
+            // selalu file pertama (48 layer/20 template).
+            val programKey = spec.programKeyAt(relFrame)
+            val glyphBitmap = if (spec.gradient != null) {
+                liveText?.programBitmapGradient(
+                    programKey,
+                    spec.gradient.startColor, spec.gradient.endColor,
+                    spec.gradient.startX, spec.gradient.startY,
+                    spec.gradient.endX, spec.gradient.endY
+                )
+            } else {
+                liveText?.programBitmap(
+                    programKey,
+                    if (animatedFill) android.graphics.Color.WHITE
+                    else spec.fillColorAt(relFrame, tracks)
+                )
+            }
             if (animatedFill && glyphBitmap != null) {
                 paint.colorFilter = android.graphics.PorterDuffColorFilter(
                     spec.fillColorAt(relFrame, tracks),
                     android.graphics.PorterDuff.Mode.SRC_IN
                 )
             }
+            // Stroke teks (84 layer/17 template): gambar glyph
+            // sekali lagi di belakang dengan warna stroke dan
+            // offset 8 arah, supaya outline-nya muncul. Efek
+            // border-outside shader tetap jalan terpisah.
+            var strokeDx = 0f
+            var strokeDy = 0f
+            fun drawGlyphPass(strokePass: Boolean) {
             if (glyphBitmap != null && spec.parts.isNotEmpty()) {
                 paint.style = Paint.Style.FILL
                 for (part in spec.parts) {
@@ -809,7 +843,12 @@ class GlEngine(
                     // fc per potong: tint hanya bila bukan putih
                     // (bitmap glyph sudah ditint fill layer).
                     val fc = part.fc?.at(relFrame, tracks)
-                    paint.colorFilter = if (fc != null && fc.size >= 3 &&
+                    paint.colorFilter = if (strokePass) {
+                        android.graphics.PorterDuffColorFilter(
+                            spec.strokeColor,
+                            android.graphics.PorterDuff.Mode.SRC_IN
+                        )
+                    } else if (fc != null && fc.size >= 3 &&
                         (fc[0] < 0.99f || fc[1] < 0.99f || fc[2] < 0.99f)
                     ) {
                         android.graphics.PorterDuffColorFilter(
@@ -830,6 +869,10 @@ class GlEngine(
                     val cx = part.rect[0] + part.rect[2] / 2f
                     val cy = part.rect[1] + part.rect[3] / 2f
                     canvas.save()
+                    if (strokePass) {
+                        // Offset outline di ruang unit layer.
+                        canvas.translate(strokeDx, strokeDy)
+                    }
                     if (anim.offsetY != 0f) {
                         canvas.translate(0f, anim.offsetY * part.rect[3])
                     }
@@ -871,6 +914,15 @@ class GlEngine(
             } else if (glyphBitmap != null) {
                 paint.style = Paint.Style.FILL
                 paint.alpha = 255
+                if (strokePass) {
+                    paint.colorFilter =
+                        android.graphics.PorterDuffColorFilter(
+                            spec.strokeColor,
+                            android.graphics.PorterDuff.Mode.SRC_IN
+                        )
+                }
+                canvas.save()
+                if (strokePass) canvas.translate(strokeDx, strokeDy)
                 canvas.drawBitmap(
                     glyphBitmap, null,
                     RectF(
@@ -879,9 +931,35 @@ class GlEngine(
                     ),
                     paint
                 )
-            } else {
+                canvas.restore()
+            } else if (!strokePass) {
                 drawTextLayer(canvas, spec)
             }
+            }
+            if (glyphBitmap != null &&
+                android.graphics.Color.alpha(spec.strokeColor) > 0
+            ) {
+                val o = 0.006f
+                for ((dx, dy) in listOf(
+                    -o to 0f, o to 0f, 0f to -o, 0f to o,
+                    -o to -o, o to -o, -o to o, o to o
+                )) {
+                    strokeDx = dx
+                    strokeDy = dy
+                    drawGlyphPass(strokePass = true)
+                }
+                strokeDx = 0f
+                strokeDy = 0f
+                paint.colorFilter = if (animatedFill) {
+                    android.graphics.PorterDuffColorFilter(
+                        spec.fillColorAt(relFrame, tracks),
+                        android.graphics.PorterDuff.Mode.SRC_IN
+                    )
+                } else {
+                    null
+                }
+            }
+            drawGlyphPass(strokePass = false)
             paint.colorFilter = null
             canvas.restore()
             return
@@ -992,20 +1070,47 @@ class GlEngine(
         val boxY = spec.box[1] * layerH
         val boxW = max(1f, spec.box[2] * layerW)
         val boxH = max(1f, spec.box[3] * layerH)
+        // Fallback font bawaan (hanya bila glyph asli tidak ada;
+        // kelas itu dilabeli di Detail). Petakan keluarga/berat
+        // dari nama font template sedekat mungkin supaya tidak
+        // terasa font acak: condensed, light, black, serif, mono,
+        // script, italic, bold.
         val lower = spec.fontName.lowercase()
+        val italic = lower.contains("italic") || lower.contains("oblique")
+        val bold = lower.contains("bold") || lower.contains("black") ||
+            lower.contains("heavy") || lower.contains("expanded") ||
+            lower.contains("akira")
         paint.typeface = when {
-            lower.contains("bold") || lower.contains("black") ||
-                lower.contains("expanded") || lower.contains("akira") ->
-                Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            lower.contains("serif") || lower.contains("alegreya") ->
-                Typeface.SERIF
             lower.contains("mono") -> Typeface.MONOSPACE
-            lower.contains("script") || lower.contains("cursive") ->
+            lower.contains("script") || lower.contains("cursive") ||
+                lower.contains("hand") ->
                 Typeface.create("cursive", Typeface.NORMAL)
-            lower.contains("italic") ->
-                Typeface.create(Typeface.DEFAULT, Typeface.ITALIC)
+            lower.contains("serif") || lower.contains("alegreya") ->
+                Typeface.create(
+                    Typeface.SERIF,
+                    when {
+                        bold && italic -> Typeface.BOLD_ITALIC
+                        bold -> Typeface.BOLD
+                        italic -> Typeface.ITALIC
+                        else -> Typeface.NORMAL
+                    }
+                )
+            lower.contains("condensed") || lower.contains("narrow") ->
+                Typeface.create(
+                    "sans-serif-condensed",
+                    if (bold) Typeface.BOLD else Typeface.NORMAL
+                )
+            lower.contains("light") || lower.contains("thin") ->
+                Typeface.create("sans-serif-light", Typeface.NORMAL)
+            bold && italic ->
+                Typeface.create(Typeface.DEFAULT, Typeface.BOLD_ITALIC)
+            bold -> Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            italic -> Typeface.create(Typeface.DEFAULT, Typeface.ITALIC)
             else -> Typeface.DEFAULT
         }
+        // Font asli template (diunduh per font_key, cache disk)
+        // menang atas tebakan keluarga dari nama font di atas.
+        spec.fontKey?.let { key -> typefaces[key]?.let { paint.typeface = it } }
         var textSize = boxH / lines.size * 0.92f
         paint.textSize = textSize
         var widest = 0f
@@ -1791,7 +1896,12 @@ class GlEngine(
         paint.flags = Paint.ANTI_ALIAS_FLAG
         paint.color = text.colorArgb
         paint.textAlign = Paint.Align.CENTER
-        paint.typeface = if (text.bold) {
+        // Montserrat dkk adalah sans geometris; sans bawaan +
+        // bold bila draft memintanya adalah pendekatan terdekat
+        // yang tersedia (font asli CapCut tidak bisa diunduh).
+        paint.typeface = if (text.bold ||
+            text.fontName.lowercase().contains("bold")
+        ) {
             Typeface.DEFAULT_BOLD
         } else {
             Typeface.DEFAULT

@@ -350,7 +350,12 @@ class CcText(
     val text: String,
     val colorArgb: Int,
     val fontSize: Float,
-    val bold: Boolean
+    val bold: Boolean,
+    // Nama font draft (fonts[0].title, mis. Montserrat di template
+    // 178, satu-satunya CapCut berteks). Path font lokal CapCut
+    // tidak bisa diunduh, jadi nama ini untuk pendekatan keluarga
+    // font + label jujur, bukan font asli.
+    val fontName: String = ""
 )
 
 /** Satu segmen visual (foto slot, overlay bawaan, atau teks). */
@@ -1125,7 +1130,16 @@ object CapCutParser {
         mat: JSONObject,
         unsupported: MutableSet<String>
     ): CcText? {
-        unsupported += "font asli teks (digambar ulang font bawaan)"
+        // Nama font dari fonts[0].title bila ada (font_name sering
+        // kosong, font_path lokal CapCut tidak bisa diunduh).
+        val fontTitle = mat.optJSONArray("fonts")
+            ?.optJSONObject(0)?.optString("title", "") ?: ""
+        val fontName = mat.optString("font_name", "").ifBlank { fontTitle }
+        unsupported += if (fontName.isNotBlank()) {
+            "font asli teks $fontName (digambar font bawaan)"
+        } else {
+            "font asli teks (digambar ulang font bawaan)"
+        }
         var text = ""
         var color = 0xFFFFFFFF.toInt()
         var fontSize = 15f
@@ -1158,7 +1172,8 @@ object CapCutParser {
             text = text,
             colorArgb = color,
             fontSize = mat.optDouble("font_size", fontSize.toDouble()).toFloat(),
-            bold = mat.optBoolean("bold", false)
+            bold = mat.optBoolean("bold", false),
+            fontName = fontName
         )
     }
 

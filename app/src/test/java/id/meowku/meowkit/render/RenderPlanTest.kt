@@ -193,12 +193,13 @@ class RenderPlanTest {
 
     @Test
     fun previewSizeIsSmallerThanExportButSameAspect() {
-        // Sisi panjang awal adaptif 720 (v0.6.6), aspek sama.
-        assertEquals(404 to 720, previewSize(1080, 1920))
-        assertEquals(720 to 720, previewSize(1080, 1080))
-        assertEquals(720 to 404, previewSize(1920, 1080))
-        // Scene 360x640 di bawah 720: tidak upscale.
-        assertEquals(360 to 640, previewSize(360, 640))
+        // Sisi panjang awal adaptif 540 (v0.6.5, dikembalikan
+        // v0.6.7 atas permintaan user), aspek sama.
+        assertEquals(304 to 540, previewSize(1080, 1920))
+        assertEquals(540 to 540, previewSize(1080, 1080))
+        assertEquals(540 to 304, previewSize(1920, 1080))
+        // Scene 360x640 di atas 540: diturunkan proporsional.
+        assertEquals(304 to 540, previewSize(360, 640))
         // Tidak upscale template kecil.
         assertEquals(270 to 480, previewSize(270, 480))
     }

@@ -33,6 +33,7 @@ class RenderSession private constructor(
     private val tracks: FloatArray?,
     shaderSources: Map<String, String>,
     liveText: LiveTextData? = null,
+    typefaces: Map<String, android.graphics.Typeface> = emptyMap(),
     val notes: List<String>,
     private val videoFiles: Map<String, File> = emptyMap()
 ) {
@@ -69,7 +70,7 @@ class RenderSession private constructor(
         Thread(runnable, "meowkit-render").apply { isDaemon = true }
     }
     val dispatcher: CoroutineDispatcher = executor.asCoroutineDispatcher()
-    private val engine = GlEngine(shaderSources, liveText) { file, ms ->
+    private val engine = GlEngine(shaderSources, liveText, typefaces) { file, ms ->
         videoFrame(file, ms)
     }
     private val simpleDrawer: SimpleFrameDrawer? =
@@ -129,7 +130,7 @@ class RenderSession private constructor(
 
     /**
      * Render satu frame preview ke bitmap (fallback bila surface
-     * editor belum siap) pada sisi panjang adaptif 720/540/432.
+     * editor belum siap) pada sisi panjang adaptif 540/360/270 (v0.6.5).
      */
     suspend fun renderPreviewFrame(
         timeUs: Long,
@@ -272,6 +273,7 @@ class RenderSession private constructor(
             val shaderSources: Map<String, String>,
             val assetBytes: Map<String, ByteArray>,
             val liveText: LiveTextData?,
+            val typefaces: Map<String, android.graphics.Typeface>,
             val notes: List<String>
         )
 
@@ -310,6 +312,7 @@ class RenderSession private constructor(
             var tracks: FloatArray? = null
             var shaderSources: Map<String, String> = emptyMap()
             var liveText: LiveTextData? = null
+            var typefaces: Map<String, android.graphics.Typeface> = emptyMap()
             val assetBitmaps = mutableMapOf<String, Bitmap>()
             val videoFiles = mutableMapOf<String, File>()
             if (plan is AmPlan) {
@@ -323,8 +326,109 @@ class RenderSession private constructor(
                         val needsTracks = plan.root.layers.any { it.needsTracks } ||
                             plan.root.overdraw?.needsTracks == true
                         if (needsTracks && plan.tracksFile != null) {
-                            downloadedTracks =
-                                TemplateJob.downloadTracks(item.id, plan.tracksFile)
+                            // Retry: tracks gagal = mode sederhana
+                            // tanpa teks/efek, jangan menyerah sekali.
+                            var lastError: Exception? = null
+                            var attempt = 0
+                            while (downloadedTracks == null && attempt < 3) {
+                                attempt++
+                                try {
+                                    downloadedTracks = TemplateJob
+                                        .downloadTracks(item.id, plan.tracksFile)
+                                } catch (e: Exception) {
+                                    lastError = e
+                                }
+                            }
+                            if (downloadedTracks == null) {
+                                throw lastError
+                                    ?: IllegalStateException("tracks gagal")
+                            }
+                        }
+                        // Glyph teks asli template (liveText) diunduh
+                        // DULUAN dan dicoba ulang sampai 3x (v0.6.7).
+                        // Dulu ia unduhan terakhir tanpa retry dan
+                        // kegagalannya ikut ter-cache selamanya dalam
+                        // proses: layer teks per-huruf (parts) tidak
+                        // punya teks fallback, jadi teks hilang total
+                        // dan teks lain jatuh ke font bawaan yang
+                        // terasa aneh (keluhan user 20 Des 2026,
+                        // template 59). Sekarang kegagalan dilabeli
+                        // jelas dan tidak di-cache, membuka lagi
+                        // template ini mencoba unduh ulang.
+                        var downloadedLiveText: LiveTextData? = null
+                        val textProgramKeys =
+                            TemplateJob.collectTextProgramKeys(plan.root)
+                        if (plan.liveTextFile != null) {
+                            var attempt = 0
+                            while (downloadedLiveText == null && attempt < 3) {
+                                attempt++
+                                try {
+                                    downloadedLiveText = LiveTextData.parse(
+                                        TemplateJob.downloadBytes(
+                                            TemplateJob.amAssetUrl(
+                                                item.id, plan.liveTextFile
+                                            )
+                                        )
+                                    )
+                                } catch (e: Exception) {
+                                    downloadedLiveText = null
+                                }
+                            }
+                            if (downloadedLiveText == null &&
+                                TemplateJob.hasTextLayers(plan.root)
+                            ) {
+                                dataNotes += "Data font/glyph teks asli " +
+                                    "gagal diunduh (3x coba): teks " +
+                                    "per-huruf bisa hilang dan teks lain " +
+                                    "digambar font bawaan. Tutup lalu " +
+                                    "buka lagi template ini untuk mencoba " +
+                                    "unduh ulang."
+                            }
+                        } else if (textProgramKeys.isNotEmpty()) {
+                            dataNotes += "Template ini tidak membawa " +
+                                "data glyph teks asli: teks digambar " +
+                                "font bawaan, bisa terasa beda dari " +
+                                "preview-nya."
+                        }
+                        val missingPrograms = textProgramKeys.filter {
+                            downloadedLiveText?.hasProgram(it) != true
+                        }
+                        if (downloadedLiveText != null &&
+                            missingPrograms.isNotEmpty()
+                        ) {
+                            dataNotes += "Sebagian glyph teks template " +
+                                "tidak ada di data teksnya " +
+                                "(${missingPrograms.size} dari " +
+                                "${textProgramKeys.size} program): teks " +
+                                "itu digambar font bawaan atau hilang."
+                        }
+                        // Font asli per font_key (riset loading
+                        // 20 Des 2026: /api/t/{id}/font/{key},
+                        // immutable 1 tahun). Hanya diunduh bila
+                        // glyph tidak lengkap, karena glyph asli
+                        // sudah font yang benar; font jadi fallback
+                        // yang benar, bukan font bawaan aneh.
+                        // Cache disk per font_key, LRU ~100 MB.
+                        val downloadedTypefaces =
+                            mutableMapOf<String, android.graphics.Typeface>()
+                        val fontKeys = TemplateJob.collectFontKeys(plan.root)
+                        if (fontKeys.isNotEmpty() &&
+                            (downloadedLiveText == null ||
+                                missingPrograms.isNotEmpty())
+                        ) {
+                            for (key in fontKeys) {
+                                val face = loadTemplateFont(
+                                    context, item.id, key
+                                )
+                                if (face != null) {
+                                    downloadedTypefaces[key] = face
+                                }
+                            }
+                            if (downloadedTypefaces.size < fontKeys.size) {
+                                dataNotes += "Sebagian font asli teks " +
+                                    "gagal diunduh, teks itu digambar " +
+                                    "font bawaan."
+                            }
                         }
                         val downloadedShaders =
                             TemplateJob.downloadShaders(item.id, plan.shaderFiles)
@@ -343,29 +447,25 @@ class RenderSession private constructor(
                                     "Satu gambar bawaan template gagal diunduh dan dilewati."
                             }
                         }
-                        // Glyph teks asli template (liveText). Gagal unduh
-                        // bukan fatal: teks digambar ulang sebagai fallback.
-                        var downloadedLiveText: LiveTextData? = null
-                        if (plan.liveTextFile != null) {
-                            try {
-                                downloadedLiveText = LiveTextData.parse(
-                                    TemplateJob.downloadBytes(
-                                        TemplateJob.amAssetUrl(item.id, plan.liveTextFile)
-                                    )
-                                )
-                            } catch (e: Exception) {
-                                dataNotes += "Data teks asli template gagal " +
-                                    "diunduh, teks digambar ulang."
-                            }
-                        }
+                        // Hanya data LENGKAP yang di-cache. Data yang
+                        // kurang (glyph/shader/aset gagal unduh) tidak
+                        // disimpan, supaya sesi berikutnya mencoba
+                        // lagi alih-alih memakai kegagalan lama
+                        // selamanya dalam proses yang sama.
+                        val complete = dataNotes.isEmpty()
                         TemplateData(
                             downloadedTracks, downloadedShaders, assetBytes,
-                            downloadedLiveText, dataNotes
-                        ).also { synchronized(dataCache) { dataCache[item.id] = it } }
+                            downloadedLiveText, downloadedTypefaces, dataNotes
+                        ).also {
+                            if (complete) {
+                                synchronized(dataCache) { dataCache[item.id] = it }
+                            }
+                        }
                     }
                     tracks = data.tracks
                     shaderSources = data.shaderSources
                     liveText = data.liveText
+                    typefaces = data.typefaces
                     notes += data.notes
                     for ((file, bytes) in data.assetBytes) {
                         val decoded = VideoExporter.decodeBytes(bytes)
@@ -471,6 +571,7 @@ class RenderSession private constructor(
                 tracks = tracks,
                 shaderSources = shaderSources,
                 liveText = liveText,
+                typefaces = typefaces,
                 notes = notes,
                 videoFiles = videoFiles
             )
@@ -478,6 +579,56 @@ class RenderSession private constructor(
             // di tengah preview jalan.
             session.warmUp()
             session
+        }
+
+        /**
+         * Font asli template dari cache disk per font_key; unduh
+         * sekali (immutable), pakai ulang antar template/sesi.
+         * Cache dibatasi ~100 MB, file terlama dibuang dulu (LRU
+         * kasar dari waktu modifikasi/akses terakhir).
+         */
+        private suspend fun loadTemplateFont(
+            context: Context,
+            templateId: String,
+            fontKey: String
+        ): android.graphics.Typeface? = withContext(Dispatchers.IO) {
+            try {
+                val dir = File(context.cacheDir, "template-fonts")
+                    .apply { mkdirs() }
+                val safe = fontKey.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                val file = File(dir, "$safe.font")
+                if (!file.exists() || file.length() == 0L) {
+                    val bytes = TemplateJob.downloadBytes(
+                        "${id.meowku.meowkit.data.TemplateItem.BASE}" +
+                            "/api/t/$templateId/font/$fontKey"
+                    )
+                    if (bytes.isEmpty()) return@withContext null
+                    val tmp = File(dir, "$safe.tmp")
+                    tmp.writeBytes(bytes)
+                    tmp.renameTo(file)
+                }
+                file.setLastModified(System.currentTimeMillis())
+                pruneFontCache(dir)
+                android.graphics.Typeface.createFromFile(file)
+            } catch (e: Exception) {
+                null
+            }
+        }
+
+        private fun pruneFontCache(dir: File) {
+            try {
+                val files = dir.listFiles()?.filter { it.isFile }
+                    ?.sortedBy { it.lastModified() } ?: return
+                var total = files.sumOf { it.length() }
+                val cap = 100L * 1024 * 1024
+                for (file in files) {
+                    if (total <= cap) break
+                    total -= file.length()
+                    file.delete()
+                }
+            } catch (e: Exception) {
+                // Prune gagal bukan alasan sesi gagal.
+            }
         }
 
         private fun placeholderBitmap(index: Int): Bitmap {

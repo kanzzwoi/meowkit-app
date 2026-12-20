@@ -53,6 +53,8 @@ DEFAULT_OPTS = {
     # v063: sdf outline per-frame + stroke band, poly contours/track,
     # copies, clips, held, blend fallback shader, warna fill track.
     "v063": False, "gradient_flip": False, "blend_force_shader": False,
+    # v067: mask teks frameFile per frame, gradient teks, stroke teks.
+    "v067": False,
     "held_mode": None,
 }
 
@@ -262,6 +264,8 @@ def parse_layer(index, l, ctx, depth):
         if not content:
             ctx.features.add("text")
             return None
+        if content.get("empty"):
+            return None  # teks kosong: tidak menggambar apa pun
         entry = ctx.texts_by_id.get(l.get("id")) or {}
         text = entry.get("text") or ""
         program_key = (content.get("files") or [None])[0]
@@ -299,6 +303,10 @@ def parse_layer(index, l, ctx, depth):
             "layer_w_px": float(layer_size[0]) if layer_size is not None else 0,
             "layer_h_px": float(layer_size[1]) if layer_size is not None else 0,
             "program": program_key, "parts": parts,
+            "program_files": content.get("files") or [],
+            "frame_file": content.get("frameFile"),
+            "gradient": content.get("gradient"),
+            "empty": bool(content.get("empty")),
         }
         return layer
 
@@ -491,11 +499,12 @@ def parse_live_text(data):
     return {"header": header, "pixels": data[4 + header_len:], "cache": {}}
 
 
-def program_image(live_text, key, fill):
+def program_image(live_text, key, fill, gradient=None):
     """Bitmap program glyph ditint fill (mask) / painted apa adanya."""
     if not live_text or not key:
         return None
-    cache_key = (key, fill)
+    cache_key = (key, fill, json.dumps(gradient, sort_keys=True)
+                 if gradient else None)
     if cache_key in live_text["cache"]:
         return live_text["cache"][cache_key]
     prog = (live_text["header"].get("programs") or {}).get(key)
@@ -531,9 +540,27 @@ def program_image(live_text, key, fill):
                 a = g[..., 0] * (fill[3] if fill else 1.0)
                 src = np.zeros_like(dst)
                 f = fill or (255, 255, 255, 1.0)
-                src[..., 0] = f[0] * a / 255
-                src[..., 1] = f[1] * a / 255
-                src[..., 2] = f[2] * a / 255
+                if gradient:
+                    # Gradient isi teks sepanjang sumbu start->end
+                    # dalam fraksi ukuran program (template 306).
+                    ys, xs = np.mgrid[y0 + gy0:y0 + gy1, x0 + gx0:x0 + gx1]
+                    fx = xs / max(1, w - 1)
+                    fy = ys / max(1, h - 1)
+                    sx, sy = gradient.get("start") or [0, 0]
+                    ex, ey = gradient.get("end") or [1, 1]
+                    dx, dy = ex - sx, ey - sy
+                    denom = dx * dx + dy * dy or 1.0
+                    t = np.clip(((fx - sx) * dx + (fy - sy) * dy) / denom,
+                                0, 1)
+                    sc = [c * 255 for c in gradient["startColor"][:3]]
+                    ec = [c * 255 for c in gradient["endColor"][:3]]
+                    for ch in range(3):
+                        src[..., ch] = (sc[ch] + (ec[ch] - sc[ch]) * t) \
+                            * a / 255
+                else:
+                    src[..., 0] = f[0] * a / 255
+                    src[..., 1] = f[1] * a / 255
+                    src[..., 2] = f[2] * a / 255
                 src[..., 3] = a
             sa = src[..., 3:4] / 255
             arr[y0 + gy0:y0 + gy1, x0 + gx0:x0 + gx1] = \
@@ -1244,7 +1271,17 @@ void main() {
         if layer["kind"] == "text":
             spec = layer["text"]
             fill = color_at(spec.get("fill_pv"), rel, tracks, spec["fill"])
-            glyph = program_image(self.live_text, spec["program"], fill)
+            program_key = spec["program"]
+            gradient = None
+            if self.opts.get("v067"):
+                files = spec.get("program_files") or []
+                ff = spec.get("frame_file")
+                if files and ff:
+                    idx = ff[min(max(rel, 0), len(ff) - 1)]
+                    program_key = files[min(max(idx, 0), len(files) - 1)]
+                gradient = spec.get("gradient")
+            glyph = program_image(self.live_text, program_key, fill,
+                                  gradient)
             if glyph is not None and spec["parts"]:
                 for part in spec["parts"]:
                     rotation = offset_y = 0.0
@@ -1290,7 +1327,27 @@ void main() {
                 tu = (u - spec["box"][0]) / spec["box"][2]
                 tv = (v - spec["box"][1]) / spec["box"][3]
                 inside = (tu >= 0) & (tu <= 1) & (tv >= 0) & (tv <= 1)
-                return sample_bilinear(glyph, tu, tv) * inside[..., None]
+                main = sample_bilinear(glyph, tu, tv) * inside[..., None]
+                stroke = spec.get("stroke")
+                if self.opts.get("v067") and stroke and stroke[3] > 0:
+                    # Stroke teks: alpha glyph digeser 8 arah di
+                    # belakang isi (84 layer/17 template).
+                    alpha = np.zeros(u.shape)
+                    o = 0.006
+                    for dx, dy in ((-o, 0), (o, 0), (0, -o), (0, o),
+                                   (-o, -o), (o, -o), (-o, o), (o, o)):
+                        su = (u - dx - spec["box"][0]) / spec["box"][2]
+                        sv = (v - dy - spec["box"][1]) / spec["box"][3]
+                        s_in = (su >= 0) & (su <= 1) & (sv >= 0) & (sv <= 1)
+                        sampled = sample_bilinear(glyph, su, sv) \
+                            * s_in[..., None]
+                        alpha = np.maximum(alpha, sampled[..., 3])
+                    under = np.zeros_like(main)
+                    for ch in range(3):
+                        under[..., ch] = stroke[ch] * alpha / 255
+                    under[..., 3] = alpha * stroke[3]
+                    return main + under * (1 - main[..., 3:4] / 255)
+                return main
             if spec["text"]:
                 return self.raster_text_fallback(layer, affine, od,
                                                  backing_w, backing_h)

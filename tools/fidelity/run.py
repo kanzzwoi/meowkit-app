@@ -73,7 +73,7 @@ def main():
     ap.add_argument("--label", default="baseline")
     ap.add_argument("--opts", default="{}")
     ap.add_argument("--preset", default="v060",
-                    choices=["v052", "v060", "v063"])
+                    choices=["v052", "v060", "v063", "v067"])
     ap.add_argument("--ids", default="")
     args = ap.parse_args()
     # v052 = semantik aplikasi lama (top-origin, parameter piksel
@@ -84,12 +84,17 @@ def main():
         "prelude_scale": False, "extra_shapes": True,
         "ma": True, "z_float": True,
     }
-    if args.preset == "v063":
+    if args.preset in ("v063", "v067"):
         # Kelas layer v0.6.3: sdf outline per-frame + stroke band,
         # poly contours/track, copies, clips, blend fallback shader,
         # warna/z/stroke/radius track. held tetap diabaikan (metadata
         # rect terlihat; crop UV/quad terbukti jauh lebih buruk).
         opts["v063"] = True
+    if args.preset == "v067":
+        # Kelas teks v0.6.7: frameFile mask per frame, gradient
+        # teks, stroke teks (demand-rect/liveText-retry adalah
+        # perilaku Android, tidak dimodelkan simulasi).
+        opts["v067"] = True
     opts.update(json.loads(args.opts))
     ids = args.ids.split(",") if args.ids else sorted(
         d for d in os.listdir(CACHE)

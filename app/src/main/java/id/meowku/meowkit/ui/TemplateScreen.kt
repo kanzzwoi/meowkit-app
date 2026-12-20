@@ -62,6 +62,7 @@ import id.meowku.meowkit.data.TemplateItem
 import id.meowku.meowkit.render.nextCatalogOffset
 import id.meowku.meowkit.render.selectCatalogAutoplay
 import id.meowku.meowkit.render.catalogHeaderCollapsed
+import id.meowku.meowkit.render.TemplateJob
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -100,19 +101,20 @@ class CatalogState {
 fun TemplateScreen(state: CatalogState, isActive: Boolean = true, onOpenTemplate: (TemplateItem) -> Unit) {
     val scope = rememberCoroutineScope()
 
-    fun loadAllPages() {
+    // Katalog lazy per halaman (v0.6.7, riset loading templateviral):
+    // awal hanya halaman pertama, halaman berikutnya saat scroll
+    // mendekati bawah. Filter/pencarian memicu muat sisanya sampai
+    // tuntas supaya hasil saring tetap benar atas seluruh katalog
+    // dan label total akurat. Pagination mengikuti `next` sampai
+    // null (509 template, 9 halaman limit 60); halaman gagal
+    // diulang, bukan berhenti diam-diam (dulu terlihat mentok 300).
+    fun loadPages(maxPages: Int) {
         if (state.loading || state.nextOffset == null) return
         state.loading = true
         state.loadJob = scope.launch {
             try {
-                // Muat SELURUH katalog mengikuti `next` sampai null
-                // (20 Des 2026: 509 template, 9 halaman limit 60).
-                // Grid langsung bisa dipakai sejak halaman pertama.
-                // Halaman yang gagal sesaat diulang, bukan berhenti
-                // diam-diam di tengah (itu yang bikin katalog terlihat
-                // mentok 300); sisa yang belum termuat dilanjutkan
-                // lagi saat tab katalog aktif kembali.
-                while (true) {
+                var loadedPages = 0
+                while (loadedPages < maxPages) {
                     val offset = state.nextOffset ?: break
                     var page: id.meowku.meowkit.data.TemplatePage? = null
                     var lastError: Exception? = null
@@ -132,6 +134,7 @@ fun TemplateScreen(state: CatalogState, isActive: Boolean = true, onOpenTemplate
                     val known = state.items.map { it.id }.toSet()
                     state.items = state.items + loaded.items.filter { it.id !in known }
                     state.pagesLoaded++
+                    loadedPages++
                     state.nextOffset = nextCatalogOffset(
                         offset, loaded.nextOffset, state.pagesLoaded
                     )
@@ -158,9 +161,29 @@ fun TemplateScreen(state: CatalogState, isActive: Boolean = true, onOpenTemplate
         }
     }
 
-    // Muat saat pertama tampil dan lanjutkan sisa halaman yang
-    // belum termuat setiap tab katalog aktif lagi.
-    LaunchedEffect(isActive) { if (isActive) loadAllPages() }
+    // Halaman pertama saat katalog aktif; sisanya lazy saat scroll
+    // mendekati bawah atau saat filter/pencarian butuh katalog utuh.
+    LaunchedEffect(isActive) { if (isActive) loadPages(1) }
+    LaunchedEffect(state.filter, state.query, isActive, state.loading) {
+        if (isActive &&
+            (state.filter != TemplateFilter.SEMUA || state.query.isNotBlank())
+        ) {
+            loadPages(Int.MAX_VALUE)
+        }
+    }
+    val lastVisibleIndex by remember {
+        derivedStateOf {
+            state.gridState.layoutInfo.visibleItemsInfo
+                .maxOfOrNull { it.index } ?: 0
+        }
+    }
+    LaunchedEffect(lastVisibleIndex, isActive, state.loading, state.items.size) {
+        if (isActive && state.items.isNotEmpty() &&
+            lastVisibleIndex >= state.items.size - 12
+        ) {
+            loadPages(1)
+        }
+    }
 
     val visible = state.items.filter { item ->
         (state.filter.app == null || item.app == state.filter.app) &&
@@ -204,6 +227,23 @@ fun TemplateScreen(state: CatalogState, isActive: Boolean = true, onOpenTemplate
             !isActive -> emptyList()
             scrolling -> playingIds.filter { it in visibleKeys }
             else -> selectCatalogAutoplay(visibleKeys, isActive = true)
+        }
+    }
+    // Prefetch job satu kartu teratas yang berhenti terlihat
+    // (keunggulan atas templateviral yang tidak prefetch): hanya
+    // job-nya (±200 KB), bukan aset, dibatalkan otomatis saat
+    // scroll lanjut/pilihan berubah karena LaunchedEffect restart.
+    LaunchedEffect(playingIds, scrolling, isActive) {
+        if (!isActive || scrolling || playingIds.isEmpty()) {
+            return@LaunchedEffect
+        }
+        delay(700L)
+        val item = state.items.firstOrNull { it.id == playingIds.first() }
+            ?: return@LaunchedEffect
+        try {
+            TemplateJob.loadPlan(item)
+        } catch (e: Exception) {
+            // Prefetch gagal diam-diam; klik tetap memuat seperti biasa.
         }
     }
     val headerCollapsed by remember {
@@ -365,8 +405,12 @@ color = Mk.Ink,
                         "Memuat ${state.items.size} template…"
                     state.query.isNotBlank() -> "${visible.size} hasil pencarian" +
                         if (state.fullyLoaded) "" else " (katalog masih dimuat…)"
-                    state.filter == TemplateFilter.CAPCUT -> "${visible.size} template CapCut"
-                    state.filter == TemplateFilter.ALIGHT -> "${visible.size} template Alight Motion"
+                    state.filter == TemplateFilter.CAPCUT ->
+                        "${visible.size} template CapCut" +
+                            if (state.fullyLoaded) "" else " (katalog masih dimuat…)"
+                    state.filter == TemplateFilter.ALIGHT ->
+                        "${visible.size} template Alight Motion" +
+                            if (state.fullyLoaded) "" else " (katalog masih dimuat…)"
                     else -> "${state.items.size} template"
                 },
                 fontSize = 12.sp,
@@ -408,7 +452,7 @@ color = Mk.Ink,
                             state.error = null
                             state.nextOffset = 0
                             state.pagesLoaded = 0
-                            loadAllPages()
+                            loadPages(1)
                         }
                     }
                 }

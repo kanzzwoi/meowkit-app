@@ -10,13 +10,15 @@ class V065LogicTest {
 
     @Test
     fun previewSizesPerLevel() {
-        // v0.6.6: level templateviral 720/540/432 (404x720 dst).
-        assertEquals(404 to 720, previewSizeForLongSide(1080, 1920, 720))
+        // v0.6.7: resolusi preview dikembalikan ke setelan v0.6.5
+        // atas permintaan user: 540/360/270.
+        assertEquals(listOf(540, 360, 270), PREVIEW_LONG_SIDES)
         assertEquals(304 to 540, previewSizeForLongSide(1080, 1920, 540))
-        assertEquals(242 to 432, previewSizeForLongSide(1080, 1920, 432))
-        assertEquals(720 to 404, previewSizeForLongSide(1920, 1080, 720))
+        assertEquals(202 to 360, previewSizeForLongSide(1080, 1920, 360))
+        assertEquals(152 to 270, previewSizeForLongSide(1080, 1920, 270))
+        assertEquals(540 to 304, previewSizeForLongSide(1920, 1080, 540))
         // Tidak upscale scene kecil.
-        assertEquals(270 to 480, previewSizeForLongSide(270, 480, 720))
+        assertEquals(270 to 480, previewSizeForLongSide(270, 480, 540))
     }
 
     @Test
@@ -24,20 +26,20 @@ class V065LogicTest {
         val c = AdaptivePreviewController()
         var now = 0L
         // Pemanasan diabaikan walau frame pertama sangat berat.
-        repeat(3) { now += 33; assertEquals(720, c.onFrame(500.0, now)) }
-        // Frame berat beruntun: turun 720 -> 540.
+        repeat(3) { now += 33; assertEquals(540, c.onFrame(500.0, now)) }
+        // Frame berat beruntun: turun 540 -> 360.
         repeat(8) { now += 100; c.onFrame(120.0, now) }
-        assertEquals(540, c.longSide)
-        // Masih berat: turun lagi ke 432 (setelah cooldown).
+        assertEquals(360, c.longSide)
+        // Masih berat: turun lagi ke 270 (setelah cooldown).
         repeat(10) { now += 200; c.onFrame(120.0, now) }
-        assertEquals(432, c.longSide)
+        assertEquals(270, c.longSide)
         // Tidak turun melewati tingkat terbawah.
         repeat(10) { now += 200; c.onFrame(200.0, now) }
-        assertEquals(432, c.longSide)
-        // Level yang pernah gagal tidak dicoba lagi sesi ini,
-        // walau frame belakangan ringan bertahan lama.
-        repeat(300) { now += 33; c.onFrame(8.0, now) }
-        assertEquals(432, c.longSide)
+        assertEquals(270, c.longSide)
+        // Perilaku v0.6.5: frame ringan bertahan lama menaikkan
+        // level lagi bertahap sampai 540.
+        repeat(600) { now += 33; c.onFrame(8.0, now) }
+        assertEquals(540, c.longSide)
     }
 
     @Test
@@ -50,7 +52,7 @@ class V065LogicTest {
             now += 50
             c.onFrame(if (i % 2 == 0) 90.0 else 10.0, now)
         }
-        assertEquals(720, c.longSide)
+        assertEquals(540, c.longSide)
     }
 
     @Test

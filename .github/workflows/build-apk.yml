@@ -58,13 +58,13 @@ jobs:
       - name: Siapkan nama file APK
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk dist/meowkit-v0.6.6.apk
+          cp app/build/outputs/apk/release/app-release.apk dist/meowkit-v0.6.7.apk
           ls -lh dist/
 
       - name: Verifikasi tanda tangan release key
         run: |
           APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
-          "$APKSIGNER" verify --print-certs dist/meowkit-v0.6.6.apk | tee /tmp/certs.txt
+          "$APKSIGNER" verify --print-certs dist/meowkit-v0.6.7.apk | tee /tmp/certs.txt
           DIGEST=$(grep -i "SHA-256 digest" /tmp/certs.txt | head -1 | sed 's/.*: //' | tr -d ': ' | tr 'A-F' 'a-f')
           echo "Signer SHA-256: $DIGEST"
           test "$DIGEST" = "922907ccfa442d90b505b777461b9f2004ba6255b880f2e2abfdc41fa8ddfa01"
@@ -72,24 +72,24 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: meowkit-v0.6.6-apk
-          path: dist/meowkit-v0.6.6.apk
+          name: meowkit-v0.6.7-apk
+          path: dist/meowkit-v0.6.7.apk
 
-      - name: Buat / perbarui GitHub Release v0.6.6
+      - name: Buat / perbarui GitHub Release v0.6.7
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.6.6
-          name: Meowkit v0.6.6
+          tag_name: v0.6.7
+          name: Meowkit v0.6.7
           body: |
-            Aplikasi Android Meowkit v0.6.6 — preview editor hemat, katalog lengkap, autoplay kartu, Storage rapi.
+            Aplikasi Android Meowkit v0.6.7 — perbaikan kelas teks semua template, resolusi preview v0.6.5, loading lebih ringan.
 
-            - Preview editor: render langsung ke layar editor (tanpa readback bitmap tiap frame), resolusi adaptif 720 → 540 → 432 mengikuti fps nyata, frame pause tajam, shader dikompilasi saat loading, efek identitas dilewati, layer kecil hanya diraster/di-upload rect-nya. Export tidak berubah kualitas/semantiknya.
-            - Katalog dimuat lengkap mengikuti halaman server sampai habis (509 template saat rilis ini), bukan berhenti di 300; halaman gagal sesaat diulang dan dilanjutkan.
-            - Kartu katalog yang terlihat otomatis muter preview (muted, loop, maks 4 bersamaan); ketuk kartu membuka detail. Sistem ketuk-1x play v0.6.5 dihapus.
-            - Storage: video detail dibatasi tingginya, tombol Simpan ke galeri / Bagikan / Hapus nempel di bawah selalu terlihat tanpa scroll. Video selesai tetap tidak otomatis ke galeri dan terhapus otomatis 24 jam.
-            - Export latar belakang maks 1 render (sisanya antre), aman dihapus dari recent apps; force stop tetap menghentikan render (batas Android).
+            - Teks: layer teks/embed tidak lagi kena potong demand-rect; data glyph/font asli diunduh duluan dengan retry dan kegagalannya tidak ter-cache (dulu teks per-huruf bisa hilang total dan font jatuh ke bawaan); font asli per font_key dimuat sebagai fallback dengan cache disk; kelas font yang benar-benar tidak tersedia dilabeli di Detail dan baris info editor.
+            - Resolusi preview editor dikembalikan ke setelan v0.6.5 (540 → 360 → 270) atas permintaan user; optimasi hemat per frame v0.6.6 tetap jalan, frame pause tetap tajam.
+            - Katalog lazy per halaman saat scroll (filter/pencarian tetap memuat katalog utuh supaya hasil benar dan label total akurat), prefetch job satu kartu yang berhenti terlihat, loading editor bertahap dengan poster cover.
+            - Import link menampilkan antrean + tahap server apa adanya.
+            - Tetap: katalog 509, autoplay kartu maks 4, Storage tombol selalu terlihat, export latar belakang maks 1 render, video Storage 24 jam tidak otomatis ke galeri.
 
             Pengguna v0.2.1 ke atas bisa langsung install menimpa (release key sama). Pengguna v0.2.0 (debug key) tetap harus uninstall dulu.
 
-            Install: unduh `meowkit-v0.6.6.apk`, buka file-nya, izinkan install dari sumber tidak dikenal bila diminta Android.
-          files: dist/meowkit-v0.6.6.apk
+            Install: unduh `meowkit-v0.6.7.apk`, buka file-nya, izinkan install dari sumber tidak dikenal bila diminta Android.
+          files: dist/meowkit-v0.6.7.apk

@@ -124,10 +124,10 @@ fun UseTemplateScreen(
     var session by remember(item.id) { mutableStateOf<RenderSession?>(null) }
     var preparing by remember(item.id) { mutableStateOf(false) }
     var frameBitmap by remember(item.id) { mutableStateOf<Bitmap?>(null) }
-    // Preview v0.6.6 render langsung ke TextureView (tanpa readback
-    // bitmap tiap frame). Bitmap hanya fallback bila surface belum
-    // siap. Frame pause digambar tajam (sisi panjang 1080), frame
-    // play ringan adaptif 720/540/432.
+    // Preview render langsung ke TextureView (tanpa readback bitmap
+    // tiap frame). Bitmap hanya fallback bila surface belum siap.
+    // Frame pause digambar tajam (sisi panjang 1080), frame play
+    // adaptif setelan v0.6.5: 540/360/270 (permintaan user v0.6.7).
     var previewSurface by remember(item.id) { mutableStateOf<Surface?>(null) }
     var hasPreviewFrame by remember(item.id) { mutableStateOf(false) }
     val previewTextureView = remember(item.id) { arrayOf<TextureView?>(null) }
@@ -169,8 +169,8 @@ fun UseTemplateScreen(
     DisposableEffect(musicPlayer) { onDispose { musicPlayer.release() } }
     var loadedAudioUrl by remember(item.id) { mutableStateOf<String?>(null) }
     val musicSyncHolder = remember(item.id) { MusicSyncStateHolder() }
-    // Resolusi preview adaptif 720 -> 540 -> 432 dari frame time
-    // terukur; export tetap resolusi pilihan user.
+    // Resolusi preview adaptif 540 -> 360 -> 270 (v0.6.5) dari
+    // frame time terukur; export tetap resolusi pilihan user.
     val adaptivePreview = remember(item.id) { AdaptivePreviewController() }
     val lastMusicSession = remember(item.id) { arrayOf<RenderSession?>(null) }
     /**
@@ -694,14 +694,30 @@ fun UseTemplateScreen(
                         )
                     }
                     if (!hasPreviewFrame && bmp == null) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            CircularProgressIndicator(color = Mk.Accent)
-                            Spacer(Modifier.height(10.dp))
-                            Text(
-                                if (plan == null) "Membaca info template…"
-                                else "Menyiapkan preview…",
-                                color = Color.White,
-                                fontSize = 13.sp
+                        // Loading bertahap ala templateviral: poster
+                        // cover langsung tampil, tahap + persen kasar
+                        // per tahap, editor usable di frame pertama.
+                        AsyncImage(
+                            model = item.coverUrl,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(12.dp)
+                        ) {
+                            MkBadge(
+                                when {
+                                    plan == null ->
+                                        "Tahap 1/3 · Membaca info template… 25%"
+                                    preparing || session == null ->
+                                        "Tahap 2/3 · Menyiapkan efek, font & aset… 60%"
+                                    else ->
+                                        "Tahap 3/3 · Frame pertama… 90%"
+                                },
+                                dark = true
                             )
                         }
                     }
@@ -825,8 +841,17 @@ fun UseTemplateScreen(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            // Catatan sesi soal teks/font (glyph gagal unduh dll)
+            // ditampilkan di sini, bukan cuma terkubur di Detail:
+            // user harus tahu kenapa teks hilang/font beda.
+            val textNote = session?.notes?.firstOrNull {
+                it.contains("teks", ignoreCase = true) ||
+                    it.contains("glyph", ignoreCase = true) ||
+                    it.contains("font", ignoreCase = true)
+            }
             val info = when {
                 error != null -> error!!
+                textNote != null -> textNote
                 plan == null -> "Membaca info template…"
                 !allFilled -> "Ketuk kotak untuk isi foto · $filledCount dari $slotCount terisi"
                 defaultSlots.isNotEmpty() ->
@@ -838,7 +863,11 @@ fun UseTemplateScreen(
             Text(
                 info,
                 fontSize = 12.sp,
-                color = if (error != null) Mk.Danger else Mk.Muted,
+                color = if (error != null || textNote != null) {
+                    Mk.Danger
+                } else {
+                    Mk.Muted
+                },
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)

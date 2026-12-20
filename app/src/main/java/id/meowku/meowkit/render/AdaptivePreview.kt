@@ -20,20 +20,23 @@ import kotlin.math.roundToInt
  *   waktu render itu (laporan user 0:06 -> 0:11).
  * Perbaikan v0.6.5: sisi panjang adaptif + pacing grid + frame-skip.
  *
- * v0.6.6 (riset templateviral 20 Des 2026): preview mereka render
- * langsung 404x720 untuk scene 1080x1920 (sisi panjang 720), turun
- * 540 lalu 432 bila fps kurang, dan level yang pernah gagal tidak
- * dicoba lagi dalam sesi yang sama. Mereka lebih mulus bukan karena
- * resolusi lebih kecil, tapi biaya per frame lebih rendah: scissor
- * demand-rect, skip efek identitas, shader dikompilasi saat loading,
- * cache FBO/tekstur, frame pause tajam. Meowkit v0.6.6 meniru
+ * v0.6.6 (riset templateviral 20 Des 2026): mereka lebih mulus bukan
+ * karena resolusi lebih kecil, tapi biaya per frame lebih rendah:
+ * scissor demand-rect, skip efek identitas, shader dikompilasi saat
+ * loading, cache FBO/tekstur, frame pause tajam. Meowkit meniru
  * perilakunya dengan implementasi sendiri + render preview langsung
  * ke TextureView (tanpa readback bitmap tiap frame).
+ *
+ * v0.6.7: atas permintaan user resolusi preview editor dikembalikan
+ * ke setelan v0.6.5 (sisi panjang 540 -> 360 -> 270, ambang adaptif
+ * v0.6.5) karena di HP-nya terasa sedikit lebih HD daripada setelan
+ * v0.6.6 (720 -> 540 -> 432 yang cepat jatuh ke level terendah).
+ * Optimasi hemat per frame v0.6.6 tetap jalan.
  * Export tidak berubah: jalur render sama, hanya resolusi preview beda.
  */
 
 /** Tingkat sisi panjang preview, dari tajam ke ringan. */
-val PREVIEW_LONG_SIDES = listOf(720, 540, 432)
+val PREVIEW_LONG_SIDES = listOf(540, 360, 270)
 
 /** Ukuran preview untuk sisi panjang tertentu; aspek sama, genap, tanpa upscale. */
 fun previewSizeForLongSide(
@@ -64,11 +67,11 @@ fun previewSizeForLongSide(
  * menjatuhkan resolusi karena frame pemanasan.
  */
 class AdaptivePreviewController(
-    private val heavyMs: Double = 42.0,
-    private val lightMs: Double = 20.0,
-    private val downSamples: Int = 4,
-    private val upHoldMs: Long = 4_000L,
-    private val cooldownMs: Long = 600L,
+    private val heavyMs: Double = 55.0,
+    private val lightMs: Double = 22.0,
+    private val downSamples: Int = 5,
+    private val upHoldMs: Long = 3_000L,
+    private val cooldownMs: Long = 900L,
     private val warmupSamples: Int = 3
 ) {
     var levelIndex: Int = 0
@@ -80,11 +83,6 @@ class AdaptivePreviewController(
     private var heavyStreak = 0
     private var lightSinceMs: Long = -1L
     private var lastChangeMs: Long = Long.MIN_VALUE / 2
-    // Level terkecil (paling tajam) yang pernah terbukti terlalu berat
-    // di sesi ini; tidak dicoba lagi walau frame belakangan ringan,
-    // supaya resolusi tidak naik-turun berulang (perilaku templateviral).
-    private var failedLevel: Int = -1
-
     /** Catat satu frame terukur; return sisi panjang yang dipakai berikutnya. */
     fun onFrame(frameMs: Double, nowMs: Long): Int {
         if (frameMs <= 0.0 || frameMs.isNaN()) return longSide
@@ -99,7 +97,6 @@ class AdaptivePreviewController(
                 levelIndex < PREVIEW_LONG_SIDES.lastIndex &&
                 nowMs - lastChangeMs >= cooldownMs
             ) {
-                failedLevel = max(failedLevel, levelIndex)
                 levelIndex++
                 heavyStreak = 0
                 lastChangeMs = nowMs
@@ -110,7 +107,7 @@ class AdaptivePreviewController(
         } else if (emaMs < lightMs && frameMs < lightMs) {
             heavyStreak = 0
             if (lightSinceMs < 0L) lightSinceMs = nowMs
-            if (levelIndex > 0 && levelIndex - 1 > failedLevel &&
+            if (levelIndex > 0 &&
                 nowMs - lightSinceMs >= upHoldMs &&
                 nowMs - lastChangeMs >= upHoldMs
             ) {
