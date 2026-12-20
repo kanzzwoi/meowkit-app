@@ -1,11 +1,30 @@
 # Meowkit (Android)
 
-Aplikasi Android Meowkit v0.6.5 — Kotlin + Jetpack Compose, package `id.meowku.meowkit`.
+Aplikasi Android Meowkit v0.6.6 — Kotlin + Jetpack Compose, package `id.meowku.meowkit`.
 
-Unduh APK: lihat halaman **Releases** repo ini (`meowkit-v0.6.5.apk`), lalu install di HP.
+Unduh APK: lihat halaman **Releases** repo ini (`meowkit-v0.6.6.apk`), lalu install di HP.
 Kalau Android minta izin "install dari sumber tidak dikenal", izinkan untuk browser/file manager yang kamu pakai membuka APK-nya.
 Pengguna v0.2.1/v0.2.2 bisa langsung install menimpa; pengguna v0.2.0 (debug key) harus uninstall dulu.
 
+
+## v0.6.6
+
+- **Preview editor hemat:** render langsung ke TextureView editor (tanpa
+  readback bitmap tiap frame), resolusi adaptif 720 → 540 → 432 dari fps
+  nyata (level yang pernah gagal tidak dicoba lagi sesi itu), frame
+  pause tajam, shader dikompilasi saat loading, efek identitas
+  (exposure netral, motion blur kecepatan ~0, blur strength 0)
+  dilewati, layer kecil hanya diraster/di-upload rect kebutuhannya
+  (scissor demand-rect), embed berat dibatasi. Export tidak berubah.
+- **Katalog lengkap:** pagination mengikuti `next` server sampai habis
+  dengan seed konsisten, retry halaman gagal, label total hanya dari
+  hasil muat tuntas (509 template 20 Des 2026, bukan 300).
+- **Autoplay kartu katalog:** kartu terlihat otomatis muter preview
+  muted+loop (maks 4 bersamaan, berhenti saat scroll jauh/pindah tab),
+  ketuk kartu buka detail; ketuk-1x play v0.6.5 dihapus. AV1 hanya
+  bila decoder perangkat mendukung, fallback H.264.
+- **Storage rapi:** video detail dibatasi tinggi, tombol Simpan ke
+  galeri/Bagikan/Hapus nempel di bawah selalu terlihat tanpa scroll.
 
 ## v0.6.5
 

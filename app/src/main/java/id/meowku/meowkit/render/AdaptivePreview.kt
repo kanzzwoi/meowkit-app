@@ -18,14 +18,22 @@ import kotlin.math.roundToInt
  *   dirender ulang secepat mungkin, membakar CPU/GPU; sebaliknya frame
  *   berat (beberapa detik) membuat posisi berikutnya melompat sejauh
  *   waktu render itu (laporan user 0:06 -> 0:11).
- * Perbaikan: sisi panjang adaptif 540 -> 360 -> 270 dari frame time
- * terukur, pacing ke grid frame + skip backlog mengikuti jam dinding,
- * cache lokasi uniform/atribut + buffer readback/quad di GlEngine.
+ * Perbaikan v0.6.5: sisi panjang adaptif + pacing grid + frame-skip.
+ *
+ * v0.6.6 (riset templateviral 20 Des 2026): preview mereka render
+ * langsung 404x720 untuk scene 1080x1920 (sisi panjang 720), turun
+ * 540 lalu 432 bila fps kurang, dan level yang pernah gagal tidak
+ * dicoba lagi dalam sesi yang sama. Mereka lebih mulus bukan karena
+ * resolusi lebih kecil, tapi biaya per frame lebih rendah: scissor
+ * demand-rect, skip efek identitas, shader dikompilasi saat loading,
+ * cache FBO/tekstur, frame pause tajam. Meowkit v0.6.6 meniru
+ * perilakunya dengan implementasi sendiri + render preview langsung
+ * ke TextureView (tanpa readback bitmap tiap frame).
  * Export tidak berubah: jalur render sama, hanya resolusi preview beda.
  */
 
 /** Tingkat sisi panjang preview, dari tajam ke ringan. */
-val PREVIEW_LONG_SIDES = listOf(540, 360, 270)
+val PREVIEW_LONG_SIDES = listOf(720, 540, 432)
 
 /** Ukuran preview untuk sisi panjang tertentu; aspek sama, genap, tanpa upscale. */
 fun previewSizeForLongSide(
@@ -56,11 +64,11 @@ fun previewSizeForLongSide(
  * menjatuhkan resolusi karena frame pemanasan.
  */
 class AdaptivePreviewController(
-    private val heavyMs: Double = 55.0,
-    private val lightMs: Double = 22.0,
-    private val downSamples: Int = 5,
-    private val upHoldMs: Long = 3_000L,
-    private val cooldownMs: Long = 900L,
+    private val heavyMs: Double = 42.0,
+    private val lightMs: Double = 20.0,
+    private val downSamples: Int = 4,
+    private val upHoldMs: Long = 4_000L,
+    private val cooldownMs: Long = 600L,
     private val warmupSamples: Int = 3
 ) {
     var levelIndex: Int = 0
@@ -72,6 +80,10 @@ class AdaptivePreviewController(
     private var heavyStreak = 0
     private var lightSinceMs: Long = -1L
     private var lastChangeMs: Long = Long.MIN_VALUE / 2
+    // Level terkecil (paling tajam) yang pernah terbukti terlalu berat
+    // di sesi ini; tidak dicoba lagi walau frame belakangan ringan,
+    // supaya resolusi tidak naik-turun berulang (perilaku templateviral).
+    private var failedLevel: Int = -1
 
     /** Catat satu frame terukur; return sisi panjang yang dipakai berikutnya. */
     fun onFrame(frameMs: Double, nowMs: Long): Int {
@@ -87,6 +99,7 @@ class AdaptivePreviewController(
                 levelIndex < PREVIEW_LONG_SIDES.lastIndex &&
                 nowMs - lastChangeMs >= cooldownMs
             ) {
+                failedLevel = max(failedLevel, levelIndex)
                 levelIndex++
                 heavyStreak = 0
                 lastChangeMs = nowMs
@@ -97,7 +110,7 @@ class AdaptivePreviewController(
         } else if (emaMs < lightMs && frameMs < lightMs) {
             heavyStreak = 0
             if (lightSinceMs < 0L) lightSinceMs = nowMs
-            if (levelIndex > 0 &&
+            if (levelIndex > 0 && levelIndex - 1 > failedLevel &&
                 nowMs - lightSinceMs >= upHoldMs &&
                 nowMs - lastChangeMs >= upHoldMs
             ) {
@@ -159,44 +172,6 @@ fun frameSkipTarget(
         ended = false
     )
 }
-
-// ------------------------------------------------------------ gestur katalog
-
-/** Jendela ketuk dua kali cepat (ms); lebih lambat = dua ketuk tunggal. */
-const val CATALOG_DOUBLE_TAP_MS = 300L
-
-enum class CatalogTapKind { SINGLE, DOUBLE }
-
-/** Klasifikasi pasangan ketuk area video katalog. */
-fun classifyCatalogTap(firstTapMs: Long, secondTapMs: Long): CatalogTapKind =
-    if (secondTapMs - firstTapMs in 0..CATALOG_DOUBLE_TAP_MS) {
-        CatalogTapKind.DOUBLE
-    } else {
-        CatalogTapKind.SINGLE
-    }
-
-/**
- * Toggle preview katalog dengan batas pemutar bersamaan ringan.
- * Urutan list = urutan mulai putar; yang paling lama diputar
- * dihentikan duluan bila batas terlampaui.
- */
-fun toggleCatalogPlaying(
-    current: List<String>,
-    id: String,
-    maxPlayers: Int = 2
-): List<String> {
-    if (id in current) return current - id
-    val next = current + id
-    return if (next.size <= max(1, maxPlayers)) next
-    else next.drop(next.size - max(1, maxPlayers))
-}
-
-/** Hentikan preview yang kartunya sudah tidak terlihat / katalog tidak aktif. */
-fun pruneCatalogPlaying(
-    current: List<String>,
-    visibleIds: Collection<String>,
-    isActive: Boolean
-): List<String> = if (!isActive) emptyList() else current.filter { it in visibleIds }
 
 // ------------------------------------------------------------ antrean + Storage
 
@@ -269,4 +244,72 @@ fun storageRemainingLabel(finishedAtMs: Long, nowMs: Long): String {
         minutes >= 1 -> "$minutes menit lagi"
         else -> "kurang dari 1 menit lagi"
     }
+}
+
+
+// ------------------------------------------------------------ v0.6.6 katalog
+
+/** Maks pemutar preview katalog bersamaan di HP kelas realme C25. */
+const val CATALOG_MAX_AUTOPLAY = 4
+
+/**
+ * Autoplay kartu ala templateviral: kartu yang terlihat otomatis
+ * muter (muted, loop), dibatasi [maxPlayers] supaya decoder tidak
+ * berebut. Prioritas kartu paling dekat tengah daftar terlihat:
+ * urutan [visibleIds] dari atas ke bawah, dipilih jendela tengah.
+ * Katalog tidak aktif (pindah tab/detail) = tidak ada yang muter.
+ */
+fun selectCatalogAutoplay(
+    visibleIds: List<String>,
+    isActive: Boolean,
+    maxPlayers: Int = CATALOG_MAX_AUTOPLAY
+): List<String> {
+    if (!isActive || visibleIds.isEmpty()) return emptyList()
+    val cap = max(1, maxPlayers)
+    val unique = visibleIds.distinct()
+    if (unique.size <= cap) return unique
+    val start = (unique.size - cap) / 2
+    return unique.subList(start, start + cap)
+}
+
+/** Batas pengaman halaman katalog (bukan batas katalognya). */
+const val CATALOG_MAX_PAGES = 50
+
+/**
+ * Offset halaman katalog berikutnya dari field `next` server.
+ * Ikuti sampai null; berhenti bila next tidak maju atau pengaman
+ * halaman tercapai. Berhenti di 300 pada v0.6.5 bukan batas server
+ * (total 509), jadi tidak ada batas 5 halaman di sini.
+ */
+fun nextCatalogOffset(currentOffset: Int, next: Int?, pagesLoaded: Int): Int? {
+    if (next == null) return null
+    if (pagesLoaded >= CATALOG_MAX_PAGES) return null
+    if (next <= currentOffset) return null
+    return next
+}
+
+/**
+ * Tinggi video detail Storage (dp): muat lebar kontainer menurut
+ * rasio, tapi tidak pernah melewati [maxHeightFraction] tinggi
+ * kontainer, supaya tombol Simpan/Bagikan/Hapus yang nempel di
+ * bawah selalu terlihat tanpa scroll (keluhan user 20 Des 2026:
+ * video 1:1 kegedean, tombol simpan tenggelam).
+ */
+fun storageVideoHeightDp(
+    containerWidthDp: Float,
+    containerHeightDp: Float,
+    aspectWidth: Int,
+    aspectHeight: Int,
+    maxHeightFraction: Float = 0.52f
+): Float {
+    val w = max(1f, containerWidthDp)
+    val h = max(1f, containerHeightDp)
+    val ratio = if (aspectWidth > 0 && aspectHeight > 0) {
+        aspectWidth.toFloat() / aspectHeight.toFloat()
+    } else {
+        9f / 16f
+    }
+    val byWidth = w / ratio
+    val cap = h * maxHeightFraction.coerceIn(0.1f, 0.9f)
+    return minOf(byWidth, cap)
 }

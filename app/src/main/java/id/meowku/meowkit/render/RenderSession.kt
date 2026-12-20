@@ -98,10 +98,38 @@ class RenderSession private constructor(
         return notes
     }
 
+    /** Kompilasi shader saat loading, di thread GL sesi. */
+    suspend fun warmUp() {
+        withContext(dispatcher) {
+            try {
+                engine.warmUpPrograms()
+            } catch (e: Exception) {
+                // Warm-up gagal tidak menggagalkan sesi; shader yang
+                // gagal tercatat dan efeknya dilewati saat render.
+            }
+        }
+    }
+
     /**
-     * Render satu frame preview pada sisi panjang adaptif
-     * (540/360/270). Jalur render sama persis dengan export,
-     * hanya resolusinya yang beda.
+     * Render frame preview LANGSUNG ke surface TextureView editor:
+     * tanpa glReadPixels, bitmap baru, dan upload ulang ke Compose
+     * tiap frame (biaya besar v0.6.5 di PowerVR). Jalur scene sama
+     * persis dengan export, hanya tujuan blit-nya beda.
+     */
+    suspend fun renderPreviewToSurface(
+        timeUs: Long,
+        surface: android.view.Surface,
+        longSide: Int = PREVIEW_LONG_SIDES.first()
+    ) {
+        withContext(dispatcher) {
+            val (w, h) = previewSizeForLongSide(plan.width, plan.height, longSide)
+            renderFrameToSurface(timeUs, surface, w, h, 0L)
+        }
+    }
+
+    /**
+     * Render satu frame preview ke bitmap (fallback bila surface
+     * editor belum siap) pada sisi panjang adaptif 720/540/432.
      */
     suspend fun renderPreviewFrame(
         timeUs: Long,
@@ -434,7 +462,7 @@ class RenderSession private constructor(
                         "foto tetap mengikuti gerakan template."
                 }
             }
-            RenderSession(
+            val session = RenderSession(
                 item = item,
                 plan = effectivePlan,
                 photoUris = photoUris,
@@ -446,6 +474,10 @@ class RenderSession private constructor(
                 notes = notes,
                 videoFiles = videoFiles
             )
+            // Shader dikompilasi sekarang (loading), bukan menyentak
+            // di tengah preview jalan.
+            session.warmUp()
+            session
         }
 
         private fun placeholderBitmap(index: Int): Bitmap {

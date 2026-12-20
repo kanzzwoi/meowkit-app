@@ -4,6 +4,9 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
+import android.graphics.SurfaceTexture
+import android.view.Surface
+import android.view.TextureView
 import android.widget.ImageView
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -83,6 +86,7 @@ import id.meowku.meowkit.render.estimatedExportMb
 import id.meowku.meowkit.render.fittedCanvasSize
 import id.meowku.meowkit.render.AdaptivePreviewController
 import id.meowku.meowkit.render.frameSkipTarget
+import id.meowku.meowkit.render.previewSizeForLongSide
 import id.meowku.meowkit.storage.RenderService
 import id.meowku.meowkit.storage.RenderStore
 import id.meowku.meowkit.render.withFps
@@ -120,6 +124,13 @@ fun UseTemplateScreen(
     var session by remember(item.id) { mutableStateOf<RenderSession?>(null) }
     var preparing by remember(item.id) { mutableStateOf(false) }
     var frameBitmap by remember(item.id) { mutableStateOf<Bitmap?>(null) }
+    // Preview v0.6.6 render langsung ke TextureView (tanpa readback
+    // bitmap tiap frame). Bitmap hanya fallback bila surface belum
+    // siap. Frame pause digambar tajam (sisi panjang 1080), frame
+    // play ringan adaptif 720/540/432.
+    var previewSurface by remember(item.id) { mutableStateOf<Surface?>(null) }
+    var hasPreviewFrame by remember(item.id) { mutableStateOf(false) }
+    val previewTextureView = remember(item.id) { arrayOf<TextureView?>(null) }
     var playing by remember(item.id) { mutableStateOf(true) }
     var ended by remember(item.id) { mutableStateOf(false) }
     var muted by remember(item.id) { mutableStateOf(false) }
@@ -158,7 +169,7 @@ fun UseTemplateScreen(
     DisposableEffect(musicPlayer) { onDispose { musicPlayer.release() } }
     var loadedAudioUrl by remember(item.id) { mutableStateOf<String?>(null) }
     val musicSyncHolder = remember(item.id) { MusicSyncStateHolder() }
-    // Resolusi preview adaptif 540 -> 360 -> 270 dari frame time
+    // Resolusi preview adaptif 720 -> 540 -> 432 dari frame time
     // terukur; export tetap resolusi pilihan user.
     val adaptivePreview = remember(item.id) { AdaptivePreviewController() }
     val lastMusicSession = remember(item.id) { arrayOf<RenderSession?>(null) }
@@ -378,13 +389,32 @@ fun UseTemplateScreen(
         }
     }
 
-    LaunchedEffect(session, playing, scrubbing) {
+    // Render satu frame preview ke surface bila siap, else bitmap.
+    suspend fun renderPreviewFrame(
+        currentSession: RenderSession,
+        posUs: Long,
+        longSide: Int
+    ) {
+        val surface = previewSurface
+        val currentPlan = plan
+        if (surface != null && surface.isValid && currentPlan != null) {
+            val (w, h) = previewSizeForLongSide(
+                currentPlan.width, currentPlan.height, longSide
+            )
+            previewTextureView[0]?.surfaceTexture?.setDefaultBufferSize(w, h)
+            currentSession.renderPreviewToSurface(posUs, surface, longSide)
+        } else {
+            frameBitmap = currentSession.renderPreviewFrame(posUs, longSide)
+        }
+        hasPreviewFrame = true
+    }
+
+    LaunchedEffect(session, playing, scrubbing, previewSurface) {
         val currentSession = session ?: return@LaunchedEffect
         if (!playing || scrubbing) {
             try {
-                frameBitmap = currentSession.renderPreviewFrame(
-                    positionUs, adaptivePreview.longSide
-                )
+                // Pause/scrub: frame tajam, bukan resolusi play ringan.
+                renderPreviewFrame(currentSession, positionUs, longSide = 1080)
             } catch (e: Exception) {
                 // Frame sesekali gagal tidak menghentikan editor.
             }
@@ -421,8 +451,8 @@ fun UseTemplateScreen(
                 continue
             }
             try {
-                frameBitmap = currentSession.renderPreviewFrame(
-                    target.positionUs, adaptivePreview.longSide
+                renderPreviewFrame(
+                    currentSession, target.positionUs, adaptivePreview.longSide
                 )
                 lastRenderedFrame = target.frameIndex
                 val renderMs = (System.nanoTime() - frameStartNanos) / 1_000_000.0
@@ -612,7 +642,46 @@ fun UseTemplateScreen(
                     contentAlignment = Alignment.Center
                 ) {
                     val bmp = frameBitmap
-                    if (bmp != null) {
+                    // Surface preview langsung; bitmap fallback di
+                    // bawahnya hanya tampil sebelum surface siap.
+                    AndroidView(
+                        factory = { ctx ->
+                            TextureView(ctx).apply {
+                                isOpaque = true
+                                previewTextureView[0] = this
+                                surfaceTextureListener =
+                                    object : TextureView.SurfaceTextureListener {
+                                        override fun onSurfaceTextureAvailable(
+                                            surfaceTexture: SurfaceTexture,
+                                            width: Int,
+                                            height: Int
+                                        ) {
+                                            previewSurface = Surface(surfaceTexture)
+                                        }
+
+                                        override fun onSurfaceTextureSizeChanged(
+                                            surfaceTexture: SurfaceTexture,
+                                            width: Int,
+                                            height: Int
+                                        ) = Unit
+
+                                        override fun onSurfaceTextureDestroyed(
+                                            surfaceTexture: SurfaceTexture
+                                        ): Boolean {
+                                            previewSurface?.release()
+                                            previewSurface = null
+                                            return true
+                                        }
+
+                                        override fun onSurfaceTextureUpdated(
+                                            surfaceTexture: SurfaceTexture
+                                        ) = Unit
+                                    }
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    if (!hasPreviewFrame && bmp != null) {
                         AndroidView(
                             factory = { ctx ->
                                 ImageView(ctx).apply {
@@ -623,7 +692,8 @@ fun UseTemplateScreen(
                             update = { it.setImageBitmap(bmp) },
                             modifier = Modifier.fillMaxSize()
                         )
-                    } else {
+                    }
+                    if (!hasPreviewFrame && bmp == null) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             CircularProgressIndicator(color = Mk.Accent)
                             Spacer(Modifier.height(10.dp))
@@ -635,12 +705,12 @@ fun UseTemplateScreen(
                             )
                         }
                     }
-                    if (!allFilled && bmp != null) {
+                    if (!allFilled && hasPreviewFrame) {
                         Box(modifier = Modifier.align(Alignment.BottomStart).padding(10.dp)) {
                             MkBadge("${slotCount - filledCount} slot kosong", dark = true)
                         }
                     }
-                    if (preparing && bmp != null) {
+                    if (preparing && hasPreviewFrame) {
                         Box(modifier = Modifier.align(Alignment.TopEnd).padding(10.dp)) {
                             MkBadge("Memperbarui…", dark = true)
                         }

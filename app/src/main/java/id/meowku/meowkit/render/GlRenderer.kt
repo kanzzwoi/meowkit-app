@@ -67,6 +67,7 @@ class GlEngine(
     private var config: EGLConfig? = null
     private var pbuffer: EGLSurface = EGL14.EGL_NO_SURFACE
     private var windowSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var windowSurfaceSource: Surface? = null
 
     private val programs = mutableMapOf<String, Int>()
     // Cache lokasi uniform/atribut: glGetUniformLocation per draw adalah
@@ -163,10 +164,22 @@ class GlEngine(
         overdraw: Float,
         presentationTimeNs: Long
     ) {
+        // Surface bisa berganti (TextureView preview dibuat ulang,
+        // atau pindah preview -> encoder): EGL surface lama untuk
+        // Surface Android lain harus dibuang dulu.
+        if (windowSurface !== EGL14.EGL_NO_SURFACE &&
+            windowSurfaceSource !== surface
+        ) {
+            makeCurrentPbuffer()
+            EGL14.eglDestroySurface(display, windowSurface)
+            windowSurface = EGL14.EGL_NO_SURFACE
+            windowSurfaceSource = null
+        }
         if (windowSurface === EGL14.EGL_NO_SURFACE) {
             val attribs = intArrayOf(EGL14.EGL_NONE)
             windowSurface = EGL14.eglCreateWindowSurface(display, config, surface, attribs, 0)
             check(windowSurface !== EGL14.EGL_NO_SURFACE) { "eglCreateWindowSurface gagal" }
+            windowSurfaceSource = surface
         }
         check(EGL14.eglMakeCurrent(display, windowSurface, windowSurface, context)) {
             "eglMakeCurrent (encoder) gagal"
@@ -175,7 +188,9 @@ class GlEngine(
         GLES20.glViewport(0, 0, width, height)
         GLES20.glDisable(GLES20.GL_BLEND)
         drawBlit(screenProgram, target, cropRect(overdraw), 1f)
-        EGLExt.eglPresentationTimeANDROID(display, windowSurface, presentationTimeNs)
+        if (presentationTimeNs > 0L) {
+            EGLExt.eglPresentationTimeANDROID(display, windowSurface, presentationTimeNs)
+        }
         check(EGL14.eglSwapBuffers(display, windowSurface)) { "eglSwapBuffers gagal" }
         makeCurrentPbuffer()
     }
@@ -185,7 +200,19 @@ class GlEngine(
             makeCurrentPbuffer()
             EGL14.eglDestroySurface(display, windowSurface)
             windowSurface = EGL14.EGL_NO_SURFACE
+            windowSurfaceSource = null
         }
+    }
+
+    /**
+     * Kompilasi semua shader efek saat loading (sebelum preview
+     * jalan), supaya compile tidak menyentak di tengah play.
+     * Shader yang gagal tercatat di [failedShaders] seperti biasa.
+     */
+    fun warmUpPrograms() {
+        init()
+        makeCurrentPbuffer()
+        for (key in shaderSources.keys) programFor(key)
     }
 
     fun release() {
@@ -287,6 +314,65 @@ class GlEngine(
 
     // ------------------------------------------------------------ scene render
 
+    /** Rect kebutuhan isi layer dari matriksnya (sudut 0..1). */
+    private fun demandRectFor(
+        affine: Affine,
+        od: Float,
+        backingW: Int,
+        backingH: Int
+    ): PixelRect {
+        val corners = listOf(
+            affine.mapX(0f, 0f) to affine.mapY(0f, 0f),
+            affine.mapX(1f, 0f) to affine.mapY(1f, 0f),
+            affine.mapX(0f, 1f) to affine.mapY(0f, 1f),
+            affine.mapX(1f, 1f) to affine.mapY(1f, 1f)
+        )
+        // Margin longgar untuk stroke/AA/offset teks per potong.
+        val margin = max(8, (max(backingW, backingH) * 0.12f).roundToInt())
+        return layerDemandRect(corners, od, backingW, backingH, margin)
+    }
+
+    /**
+     * Efek yang hasilnya tidak bisa menyebar keluar rect isi layer
+     * (pointwise) atau yang dilewati karena identitas. Efek lain
+     * (tile/blur/glow/warp/dll) membuat demand jadi layar penuh.
+     */
+    private fun effectsKeepDemand(
+        layer: AmLayer,
+        relFrame: Int,
+        tracks: FloatArray?
+    ): Boolean {
+        val pointwise = setOf(
+            "exposure", "lift", "satvib", "hueshift", "invert",
+            "posterize", "threshold", "colorkey", "lumakey3"
+        )
+        return layer.effects.all { effect ->
+            effectShortName(effect.id) in pointwise ||
+                isIdentityEffectAt(effect, layer, relFrame, tracks)
+        }
+    }
+
+    /** Deteksi efek identitas dari parameter frame ini. */
+    private fun isIdentityEffectAt(
+        effect: AmEffect,
+        layer: AmLayer,
+        relFrame: Int,
+        tracks: FloatArray?
+    ): Boolean {
+        val params = effect.params.mapValues { (_, value) ->
+            value.scalarAt(relFrame, tracks)
+        }
+        val velocity = layer.prelude["acVelocity"]?.at(relFrame, tracks)
+        val scaleVelocity =
+            layer.prelude["acScaleVelocity"]?.scalarAt(relFrame, tracks) ?: 0f
+        return isIdentityEffect(
+            effect.id, params,
+            velocity?.getOrElse(0) { 0f } ?: 0f,
+            velocity?.getOrElse(1) { 0f } ?: 0f,
+            scaleVelocity
+        )
+    }
+
     /**
      * Render satu scene pada [frame] ke target comp seukuran
      * output + overdraw. Pemanggil wajib [releaseTarget] hasilnya.
@@ -340,9 +426,25 @@ class GlEngine(
                 releaseTarget(clipMask)
             }
 
+            // Scissor demand-rect: composite hanya men-shade rect
+            // yang bisa berubah. Hanya aman bila efek tidak menyebar
+            // keluar rect isi dan blending tidak mengubah comp di
+            // luar isi (mask/exclude mengubah, jadi tanpa scissor).
+            val demand = if (layer.blendShaderKey == null &&
+                layer.blending !in setOf("mask", "exclude") &&
+                layer.copies == null && layer.clips.isEmpty() &&
+                effectsKeepDemand(layer, relFrame, tracks)
+            ) {
+                demandRectFor(
+                    layer.matrixAt(relFrame, tracks), od, backingW, backingH
+                )
+            } else {
+                null
+            }
             comp = compositeLayer(
                 content, comp, layer, relFrame, tracks,
-                od, backingW, backingH, pixelScale, outWidth, outHeight, opacity
+                od, backingW, backingH, pixelScale, outWidth, outHeight, opacity,
+                demand
             )
             releaseTarget(content)
         }
@@ -535,7 +637,14 @@ class GlEngine(
             // Embed raksasa (mis. 1080x27593 mask template 59) tidak
             // boleh melebihi batas tekstur GL: perkecil proporsional,
             // geometri quad tidak berubah.
-            val maxChild = 4096f
+            // Embed berat (>15 layer anak) dibatasi seukuran canvas
+            // output x2: geometri quad tidak berubah, hanya resolusi
+            // isi embed yang tidak melebihi kebutuhan layar.
+            val maxChild = if (embed.layers.size > 15) {
+                max(outWidth, outHeight) * 2f
+            } else {
+                4096f
+            }
             if (embed.width * scale > maxChild || embed.height * scale > maxChild) {
                 scale = minOf(
                     scale,
@@ -578,13 +687,27 @@ class GlEngine(
             return target
         }
 
-        // Shape / teks: gambar lewat Canvas ke bitmap seukuran backing.
+        // Shape / teks: gambar lewat Canvas. Demand-rect membatasi
+        // raster + upload hanya ke rect isi layer (layer kecil tidak
+        // lagi meng-upload bitmap seukuran backing penuh tiap frame);
+        // target sudah di-clear transparan, di luar rect tetap kosong.
+        val demand = demandRectFor(affine, od, backingW, backingH)
+        if (demand.isEmpty) return target
+        val useDemand = demandRectWorthwhile(demand, backingW, backingH)
         val bitmap = contentBitmap(backingW, backingH)
         val canvas = Canvas(bitmap)
+        // Bitmap terbalik vertikal terhadap scene: rect scene
+        // top-origin (x, y) ada di bitmap y = backingH - y - h.
+        val bitmapY = backingH - demand.y - demand.h
+        canvas.save()
+        if (useDemand) {
+            canvas.clipRect(
+                demand.x, bitmapY, demand.x + demand.w, bitmapY + demand.h
+            )
+        }
         canvas.drawColor(android.graphics.Color.TRANSPARENT, android.graphics.PorterDuff.Mode.CLEAR)
         // Gambar terbalik vertikal: tekstur bottom-origin (baris atas
         // gambar di v=1), canvas tetap top-origin.
-        canvas.save()
         canvas.translate(0f, backingH.toFloat())
         canvas.scale(1f, -1f)
         drawLayerCanvas(canvas, layer, affine, od, backingW, backingH, photos, assetBitmaps, relFrame, tracks)
@@ -592,7 +715,20 @@ class GlEngine(
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, target.tex)
-        GLUtils.texSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, bitmap)
+        if (useDemand) {
+            val cropped = Bitmap.createBitmap(
+                bitmap, demand.x, bitmapY, demand.w, demand.h
+            )
+            try {
+                GLUtils.texSubImage2D(
+                    GLES20.GL_TEXTURE_2D, 0, demand.x, bitmapY, cropped
+                )
+            } finally {
+                if (cropped !== bitmap) cropped.recycle()
+            }
+        } else {
+            GLUtils.texSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, bitmap)
+        }
         return target
     }
 
@@ -1213,6 +1349,10 @@ class GlEngine(
         outWidth: Int,
         outHeight: Int
     ): RenderTarget {
+        // Efek identitas frame ini = copy persis, lewati semua pass
+        // (mis. exposure netral, motion blur kecepatan ~0). Tile
+        // tidak pernah identitas: scale=1 pun mengulang isi layer.
+        if (isIdentityEffectAt(effect, layer, relFrame, tracks)) return input
         var current = input
         for (group in effect.groups) {
             if (!group.isOn(relFrame, tracks)) continue
@@ -1412,7 +1552,8 @@ class GlEngine(
         pixelScale: Float,
         outWidth: Int,
         outHeight: Int,
-        opacity: Float
+        opacity: Float,
+        demand: PixelRect? = null
     ): RenderTarget {
         val blendKey = layer.blendShaderKey
         if (blendKey != null) {
@@ -1460,7 +1601,15 @@ class GlEngine(
         val blendMode = blendModeOf(layer.blending)
         if (!blendMode.usesGlBlendFunc()) {
             val out = acquire(backingW, backingH)
+            // Hasil di luar demand = comp lama; salin dulu, lalu
+            // shader blend hanya di dalam rect.
+            if (demand != null && demandRectWorthwhile(demand, backingW, backingH)) {
+                bindTarget(out)
+                GLES20.glDisable(GLES20.GL_BLEND)
+                drawBlit(blitProgram, comp, IDENTITY_UV, 1f)
+            }
             bindTarget(out)
+            enableScissor(demand, backingW, backingH)
             GLES20.glDisable(GLES20.GL_BLEND)
             GLES20.glUseProgram(blendProgram)
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
@@ -1476,11 +1625,13 @@ class GlEngine(
             uniformLoc(blendProgram, "uOpacity")
                 .takeIf { it >= 0 }?.let { GLES20.glUniform1f(it, opacity) }
             drawFullscreenQuad(blendProgram)
+            GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
             releaseTarget(comp)
             return out
         }
 
         bindTarget(comp)
+        enableScissor(demand, backingW, backingH)
         GLES20.glEnable(GLES20.GL_BLEND)
         when (layer.blending) {
             "mask" -> GLES20.glBlendFunc(GLES20.GL_ZERO, GLES20.GL_SRC_ALPHA)
@@ -1499,9 +1650,25 @@ class GlEngine(
             else -> GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA)
         }
         drawBlit(blitProgram, content, IDENTITY_UV, opacity)
+        GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
         GLES20.glBlendEquation(GLES20.GL_FUNC_ADD)
         GLES20.glDisable(GLES20.GL_BLEND)
         return comp
+    }
+
+    /**
+     * Scissor ke demand rect (top-origin) dalam backing bottom-origin:
+     * y GL dihitung dari bawah. Rect penuh/kosong = tanpa scissor.
+     */
+    private fun enableScissor(demand: PixelRect?, backingW: Int, backingH: Int) {
+        if (demand == null || !demandRectWorthwhile(demand, backingW, backingH)) {
+            GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
+            return
+        }
+        GLES20.glEnable(GLES20.GL_SCISSOR_TEST)
+        GLES20.glScissor(
+            demand.x, backingH - demand.y - demand.h, demand.w, demand.h
+        )
     }
 
     // ------------------------------------------------------------ CapCut

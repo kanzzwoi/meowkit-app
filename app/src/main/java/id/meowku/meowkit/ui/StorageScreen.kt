@@ -15,7 +15,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -58,7 +60,9 @@ import coil.compose.AsyncImage
 import id.meowku.meowkit.R
 import id.meowku.meowkit.render.RenderStatus
 import id.meowku.meowkit.render.VideoExporter
+import id.meowku.meowkit.render.fittedCanvasSize
 import id.meowku.meowkit.render.formatTimeLabel
+import id.meowku.meowkit.render.storageVideoHeightDp
 import id.meowku.meowkit.render.queuePosition
 import id.meowku.meowkit.render.storageRemainingLabel
 import id.meowku.meowkit.storage.RenderJobRecord
@@ -342,16 +346,41 @@ private fun StorageDetail(
     val canPlay = job.status == RenderStatus.DONE &&
         job.outputPath.isNotBlank() && videoFile.exists()
 
-    Column(
-        modifier = Modifier.fillMaxSize().background(Mk.Bg)
-            .verticalScroll(rememberScrollState())
-    ) {
+    // v0.6.6: video dibatasi tinggi area yang tersisa dan tombol
+    // Simpan/Bagikan/Hapus nempel di bawah, selalu terlihat tanpa
+    // scroll (keluhan user: video 1:1 kegedean, tombol simpan
+    // tenggelam). Rasio 1:1 dan 9:16 sama-sama muat di 360px.
+    Column(modifier = Modifier.fillMaxSize().background(Mk.Bg)) {
         MkTopBar(title = job.title, subtitle = statusLine(job, 0, nowMs), onBack = onBack)
 
-        Column(modifier = Modifier.padding(horizontal = 16.dp)) {
+        Column(
+            modifier = Modifier.weight(1f).padding(horizontal = 16.dp)
+        ) {
             if (canPlay) {
-                StoragePlayer(videoFile)
-                Spacer(Modifier.height(12.dp))
+                BoxWithConstraints(
+                    modifier = Modifier.fillMaxWidth().weight(1f),
+                    contentAlignment = Alignment.Center
+                ) {
+                    val ratio = if (job.width > 0 && job.height > 0) {
+                        job.width.toFloat() / job.height.toFloat()
+                    } else {
+                        9f / 16f
+                    }
+                    // Tinggi video juga tidak melewati 52% area detail
+                    // walau layarnya tinggi, supaya info + tombol
+                    // selalu kebagian tempat.
+                    val cappedH = storageVideoHeightDp(
+                        maxWidth.value, maxHeight.value / 0.52f,
+                        job.width, job.height
+                    )
+                    val (videoW, videoH) = fittedCanvasSize(
+                        maxWidth.value,
+                        minOf(maxHeight.value, cappedH),
+                        ratio
+                    )
+                    StoragePlayer(videoFile, videoW, videoH)
+                }
+                Spacer(Modifier.height(8.dp))
             } else if (job.status == RenderStatus.RUNNING ||
                 job.status == RenderStatus.QUEUED
             ) {
@@ -405,21 +434,31 @@ private fun StorageDetail(
                         .format(Date(job.finishedAtMs))} · ${formatSize(job.sizeBytes)} · " +
                         "durasi ${formatTimeLabel(job.durationS)} · " +
                         if (job.audioIncluded) "musik ikut" else "tanpa musik",
-                    fontSize = 13.sp, color = Mk.Muted
+                    fontSize = 13.sp, color = Mk.Muted, maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
                     "Terhapus otomatis ${storageRemainingLabel(job.finishedAtMs, nowMs)} " +
                         "(24 jam dari selesai). Simpan ke galeri / bagikan sebelum itu " +
                         "kalau mau permanen.",
-                    fontSize = 13.sp, color = Mk.Ink, fontWeight = FontWeight.SemiBold
+                    fontSize = 13.sp, color = Mk.Ink, fontWeight = FontWeight.SemiBold,
+                    maxLines = 3, overflow = TextOverflow.Ellipsis
                 )
-                for (note in job.notes.distinct()) {
+                for (note in job.notes.distinct().take(2)) {
                     Spacer(Modifier.height(4.dp))
-                    Text("• $note", fontSize = 12.sp, color = Mk.Muted)
+                    Text(
+                        "• $note", fontSize = 12.sp, color = Mk.Muted,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis
+                    )
                 }
-                Spacer(Modifier.height(16.dp))
+            }
+            Spacer(Modifier.height(12.dp))
+        }
 
+        // Bar aksi nempel di bawah: selalu terlihat.
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+            if (job.status == RenderStatus.DONE) {
                 MkButton(
                     text = when {
                         saving -> "Menyimpan…"
@@ -448,7 +487,7 @@ private fun StorageDetail(
                         }
                     }
                 }
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     ShareChip("WhatsApp", Modifier.weight(1f)) {
                         shareStorageVideo(context, videoFile, "com.whatsapp") {
@@ -466,7 +505,7 @@ private fun StorageDetail(
                         }
                     }
                 }
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(10.dp))
             }
 
             if (job.status == RenderStatus.FAILED ||
@@ -482,7 +521,7 @@ private fun StorageDetail(
                         onBack()
                     }
                 }
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(10.dp))
             }
 
             if (job.status == RenderStatus.QUEUED ||
@@ -499,14 +538,13 @@ private fun StorageDetail(
                     RenderService.cancel(context, job.id)
                     if (job.status == RenderStatus.QUEUED) onDeleted()
                 }
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(10.dp))
             }
 
             if (job.status != RenderStatus.RUNNING) {
                 MkSecondaryButton(text = "Hapus dari Storage") {
                     confirmDelete = true
                 }
-                Spacer(Modifier.height(20.dp))
             }
         }
     }
@@ -548,7 +586,7 @@ private fun StorageDetail(
 }
 
 @Composable
-private fun StoragePlayer(videoFile: File) {
+private fun StoragePlayer(videoFile: File, widthDp: Float, heightDp: Float) {
     val context = LocalContext.current
     var playing by remember(videoFile.absolutePath) { mutableStateOf(false) }
     val player = remember(videoFile.absolutePath) {
@@ -563,8 +601,7 @@ private fun StoragePlayer(videoFile: File) {
     }
     MkShadowBox(radius = 18.dp) {
         Box(
-            modifier = Modifier.fillMaxWidth()
-                .aspectRatio(9f / 16f)
+            modifier = Modifier.width(widthDp.dp).height(heightDp.dp)
                 .clip(RoundedCornerShape(18.dp))
                 .background(Color.Black)
                 .border(2.dp, Mk.Ink, RoundedCornerShape(18.dp))
@@ -610,11 +647,6 @@ private fun StoragePlayer(videoFile: File) {
             }
         }
     }
-    Spacer(Modifier.height(6.dp))
-    Text(
-        if (playing) "Ketuk video untuk pause" else "Ketuk video untuk putar",
-        fontSize = 12.sp, color = Mk.Muted
-    )
 }
 
 @Composable

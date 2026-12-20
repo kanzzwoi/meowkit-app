@@ -5,8 +5,6 @@ import android.view.LayoutInflater
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -61,8 +59,8 @@ import androidx.compose.ui.res.painterResource
 import id.meowku.meowkit.R
 import id.meowku.meowkit.data.TemplateApi
 import id.meowku.meowkit.data.TemplateItem
-import id.meowku.meowkit.render.pruneCatalogPlaying
-import id.meowku.meowkit.render.toggleCatalogPlaying
+import id.meowku.meowkit.render.nextCatalogOffset
+import id.meowku.meowkit.render.selectCatalogAutoplay
 import id.meowku.meowkit.render.catalogHeaderCollapsed
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -89,6 +87,11 @@ class CatalogState {
     var query by mutableStateOf("")
     val gridState = LazyGridState()
     var loadJob: Job? = null
+    // Seed tetap selama satu rangkaian pagination; ganti seed di
+    // tengah jalan bikin item terlewat/duplikat (urutan server
+    // bergantung seed).
+    val seed: Int = (0..15).random()
+    var pagesLoaded: Int = 0
 
     val fullyLoaded: Boolean get() = nextOffset == null && items.isNotEmpty()
 }
@@ -102,31 +105,62 @@ fun TemplateScreen(state: CatalogState, isActive: Boolean = true, onOpenTemplate
         state.loading = true
         state.loadJob = scope.launch {
             try {
-                // Muat seluruh katalog halaman demi halaman (60 per halaman)
-                // di latar belakang; grid langsung bisa dipakai sejak halaman
-                // pertama tiba dan terus bertambah sampai habis.
+                // Muat SELURUH katalog mengikuti `next` sampai null
+                // (20 Des 2026: 509 template, 9 halaman limit 60).
+                // Grid langsung bisa dipakai sejak halaman pertama.
+                // Halaman yang gagal sesaat diulang, bukan berhenti
+                // diam-diam di tengah (itu yang bikin katalog terlihat
+                // mentok 300); sisa yang belum termuat dilanjutkan
+                // lagi saat tab katalog aktif kembali.
                 while (true) {
                     val offset = state.nextOffset ?: break
-                    val page = TemplateApi.fetchPage(offset)
+                    var page: id.meowku.meowkit.data.TemplatePage? = null
+                    var lastError: Exception? = null
+                    for (attempt in 0 until 3) {
+                        try {
+                            page = TemplateApi.fetchPage(offset, seed = state.seed)
+                            break
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            lastError = e
+                            if (attempt < 2) delay(800L * (attempt + 1))
+                        }
+                    }
+                    val loaded = page ?: throw (lastError
+                        ?: IllegalStateException("Katalog gagal dimuat"))
                     val known = state.items.map { it.id }.toSet()
-                    state.items = state.items + page.items.filter { it.id !in known }
-                    state.nextOffset = page.nextOffset
-                    if (page.total > 0) state.total = page.total
+                    state.items = state.items + loaded.items.filter { it.id !in known }
+                    state.pagesLoaded++
+                    state.nextOffset = nextCatalogOffset(
+                        offset, loaded.nextOffset, state.pagesLoaded
+                    )
+                    // Total hanya dari hasil muat tuntas; field counts
+                    // server tidak bisa diandalkan (absen di respons
+                    // publik). Label tidak mengklaim total sebelum
+                    // semua halaman tiba.
+                    if (state.nextOffset == null) state.total = state.items.size
                     state.error = null
-                    if (page.items.isEmpty()) break
+                    if (loaded.items.isEmpty()) break
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 if (state.items.isEmpty()) {
                     state.error =
                         "Katalog template gagal dimuat. Cek internet kamu, lalu coba lagi."
                 }
+                // Sebagian sudah termuat: nextOffset tetap menunjuk
+                // halaman yang gagal, dilanjutkan saat tab aktif lagi.
             } finally {
                 state.loading = false
             }
         }
     }
 
-    LaunchedEffect(Unit) { loadAllPages() }
+    // Muat saat pertama tampil dan lanjutkan sisa halaman yang
+    // belum termuat setiap tab katalog aktif lagi.
+    LaunchedEffect(isActive) { if (isActive) loadAllPages() }
 
     val visible = state.items.filter { item ->
         (state.filter.app == null || item.app == state.filter.app) &&
@@ -148,11 +182,13 @@ fun TemplateScreen(state: CatalogState, isActive: Boolean = true, onOpenTemplate
             }
         }
     }
-    // Preview katalog v0.6.5: TIDAK ada autoplay idle. Ketuk area
-    // video = play/pause, ketuk dua kali cepat area video = buka
-    // detail, ketuk papan putih deskripsi = buka detail. Maks 2
-    // pemutar bersamaan; berhenti saat kartu scroll jauh (tidak
-    // terlihat lagi), pindah tab, atau buka detail (isActive false).
+    // Preview katalog v0.6.6 ala templateviral: kartu yang terlihat
+    // otomatis muter preview-nya (muted, loop), maks 4 pemutar
+    // bersamaan di HP kelas realme C25 (situs maks 6). Ketuk kartu
+    // langsung buka detail; ketuk-1x play/pause v0.6.5 dihapus atas
+    // permintaan user. Scroll cepat tidak memulai pemutar baru
+    // (yang sudah jalan dan masih terlihat diteruskan), pindah tab
+    // / buka detail menghentikan semua.
     var playingIds by remember { mutableStateOf<List<String>>(emptyList()) }
     val visibleKeys by remember {
         derivedStateOf {
@@ -160,9 +196,15 @@ fun TemplateScreen(state: CatalogState, isActive: Boolean = true, onOpenTemplate
                 .mapNotNull { it.key as? String }
         }
     }
-    LaunchedEffect(visibleKeys, isActive) {
-        val pruned = pruneCatalogPlaying(playingIds, visibleKeys, isActive)
-        if (pruned != playingIds) playingIds = pruned
+    val scrolling by remember {
+        derivedStateOf { state.gridState.isScrollInProgress }
+    }
+    LaunchedEffect(visibleKeys, isActive, scrolling) {
+        playingIds = when {
+            !isActive -> emptyList()
+            scrolling -> playingIds.filter { it in visibleKeys }
+            else -> selectCatalogAutoplay(visibleKeys, isActive = true)
+        }
     }
     val headerCollapsed by remember {
         derivedStateOf {
@@ -196,8 +238,9 @@ fun TemplateScreen(state: CatalogState, isActive: Boolean = true, onOpenTemplate
                 Spacer(Modifier.size(8.dp))
                 Text(
                     when {
-                        state.total > 0 && state.fullyLoaded -> "· ${state.total} template"
-                        state.total > 0 -> "· memuat ${state.items.size}/${state.total}…"
+                        state.fullyLoaded -> "· ${state.items.size} template"
+                        state.items.isNotEmpty() ->
+                            "· memuat ${state.items.size} template…"
                         else -> ""
                     },
                     fontSize = 12.sp,
@@ -317,13 +360,14 @@ color = Mk.Ink,
             Spacer(Modifier.height(6.dp))
             Text(
                 when {
-                    state.total > 0 && !state.fullyLoaded ->
-                        "Memuat ${state.items.size} dari ${state.total} template…"
-                    state.query.isNotBlank() -> "${visible.size} hasil pencarian"
+                    !state.fullyLoaded && state.query.isBlank() &&
+                        state.filter == TemplateFilter.SEMUA ->
+                        "Memuat ${state.items.size} template…"
+                    state.query.isNotBlank() -> "${visible.size} hasil pencarian" +
+                        if (state.fullyLoaded) "" else " (katalog masih dimuat…)"
                     state.filter == TemplateFilter.CAPCUT -> "${visible.size} template CapCut"
                     state.filter == TemplateFilter.ALIGHT -> "${visible.size} template Alight Motion"
-                    state.total > 0 -> "${state.total} template"
-                    else -> "${visible.size} template"
+                    else -> "${state.items.size} template"
                 },
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -363,6 +407,7 @@ color = Mk.Ink,
                         MkButton(text = "Coba lagi") {
                             state.error = null
                             state.nextOffset = 0
+                            state.pagesLoaded = 0
                             loadAllPages()
                         }
                     }
@@ -385,11 +430,6 @@ color = Mk.Ink,
                             item = item,
                             variantCount = item.projects.size,
                             playing = isActive && item.id in playingIds,
-                            onTogglePlay = {
-                                playingIds = toggleCatalogPlaying(
-                                    playingIds, item.id, maxPlayers = 2
-                                )
-                            },
                             onOpen = {
                                 playingIds = emptyList()
                                 if (item.projects.size > 1) {
@@ -529,22 +569,13 @@ private fun TemplateCard(
     item: TemplateItem,
     variantCount: Int = 1,
     playing: Boolean = false,
-    onTogglePlay: () -> Unit = {},
     onOpen: () -> Unit
 ) {
     MkCard {
-        Column {
-            // Area video: ketuk = play/pause, ketuk dua kali cepat =
-            // buka detail. detectTapGestures membedakan keduanya:
-            // ketuk tunggal lambat tetap play/pause, tidak bentrok.
-            Box(
-                modifier = Modifier.pointerInput(item.id) {
-                    detectTapGestures(
-                        onTap = { onTogglePlay() },
-                        onDoubleTap = { onOpen() }
-                    )
-                }
-            ) {
+        Column(modifier = Modifier.clickable { onOpen() }) {
+            // Area video autoplay saat kartu terlihat; ketuk di mana
+            // pun di kartu membuka detail.
+            Box {
                 AsyncImage(
                     model = item.coverUrl,
                     contentDescription = item.title,
@@ -556,27 +587,6 @@ private fun TemplateCard(
                 )
                 if (playing) {
                     CatalogPreview(item)
-                }
-                // Ikon play lingkaran kecil tipis di tengah area video
-                // (pause saat sedang jalan).
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .size(34.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(Mk.Ink.copy(alpha = 0.35f))
-                        .border(
-                            1.dp,
-                            androidx.compose.ui.graphics.Color.White.copy(alpha = 0.9f),
-                            RoundedCornerShape(999.dp)
-                        ),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        if (playing) "❚❚" else "▶",
-                        fontSize = if (playing) 10.sp else 13.sp,
-                        color = androidx.compose.ui.graphics.Color.White
-                    )
                 }
                 Box(
                     modifier = Modifier
@@ -602,11 +612,10 @@ private fun TemplateCard(
                     MkBadge(item.appLabel, dark = true)
                 }
             }
-            // Papan putih deskripsi: ketuk = buka detail.
+            // Papan putih deskripsi.
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable { onOpen() }
                     .padding(10.dp)
             ) {
                 Text(
@@ -630,14 +639,37 @@ private fun TemplateCard(
 }
 
 
-/** Preview video katalog: hanya jalan setelah user mengetuk area video. */
+/** Decoder AV1 perangkat ini ada? Dicek sekali; realme C25 umumnya tidak. */
+private val deviceSupportsAv1: Boolean by lazy {
+    try {
+        android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS)
+            .codecInfos.any { info ->
+                !info.isEncoder && info.supportedTypes.any {
+                    it.equals("video/av01", ignoreCase = true)
+                }
+            }
+    } catch (e: Exception) {
+        false
+    }
+}
+
+/**
+ * Preview video katalog autoplay (muted, loop) untuk kartu terlihat.
+ * AV1 hanya bila template punya varian AV1 DAN decoder perangkat
+ * mendukung; error putar jatuh sekali ke H.264 URL yang sama tanpa
+ * codec=av1.
+ */
 @Composable
 private fun CatalogPreview(item: TemplateItem) {
     val context = LocalContext.current
     var ready by remember(item.id) { mutableStateOf(false) }
+    var fellBack by remember(item.id) { mutableStateOf(false) }
+    val useAv1 = item.previewAv1 && deviceSupportsAv1
     val player = remember(item.id) {
         ExoPlayer.Builder(context).build().apply {
-            setMediaItem(MediaItem.fromUri(item.previewUrl))
+            setMediaItem(
+                MediaItem.fromUri(if (useAv1) item.previewAv1Url else item.previewUrl)
+            )
             repeatMode = ExoPlayer.REPEAT_MODE_ONE
             volume = 0f
             prepare()
@@ -648,6 +680,16 @@ private fun CatalogPreview(item: TemplateItem) {
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_READY) ready = true
+            }
+
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                if (useAv1 && !fellBack) {
+                    fellBack = true
+                    ready = false
+                    player.setMediaItem(MediaItem.fromUri(item.previewUrl))
+                    player.prepare()
+                    player.playWhenReady = true
+                }
             }
         }
         player.addListener(listener)

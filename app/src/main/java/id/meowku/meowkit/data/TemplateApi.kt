@@ -29,10 +29,19 @@ data class TemplateItem(
     val durationS: Double,
     val slots: Int,
     val tier: String,
-    val projects: List<TemplateVariant> = emptyList()
+    val projects: List<TemplateVariant> = emptyList(),
+    val previewAv1: Boolean = false,
+    val previewVersion: String = ""
 ) {
     val coverUrl: String get() = "$BASE/api/t/$id/cover"
-    val previewUrl: String get() = "$BASE/api/t/$id/preview"
+    /** Preview kartu H.264 (selalu ada). */
+    val previewUrl: String
+        get() = "$BASE/api/t/$id/preview.mp4" +
+            if (previewVersion.isNotBlank()) "?v=$previewVersion" else ""
+    /** Preview kartu AV1 (474/509, ±separuh ukuran); hanya bila decoder mendukung. */
+    val previewAv1Url: String
+        get() = "$BASE/api/t/$id/preview.mp4?codec=av1" +
+            if (previewVersion.isNotBlank()) "&v=$previewVersion" else ""
     /** URL media bawaan template (foto slot/overlay/musik) per material id. */
     fun mediaUrl(materialId: String): String = "$BASE/api/t/$id/media/$materialId"
     val appLabel: String get() = if (app == "capcut") "CapCut" else "Alight Motion"
@@ -82,9 +91,22 @@ object TemplateApi {
 
     // ------------------------------------------------------------ katalog
 
-    suspend fun fetchPage(offset: Int, limit: Int = PAGE_SIZE): TemplatePage =
+    /**
+     * Satu halaman katalog. [seed] harus sama selama satu rangkaian
+     * pagination (urutan server bergantung seed; ganti seed di tengah
+     * bikin item terlewat/duplikat). Ikuti `next` sampai null:
+     * total 20 Des 2026 = 509, bukan 300.
+     */
+    suspend fun fetchPage(
+        offset: Int,
+        limit: Int = PAGE_SIZE,
+        seed: Int = 0
+    ): TemplatePage =
         withContext(Dispatchers.IO) {
-            val url = URL("${TemplateItem.BASE}/api/templates?limit=$limit&offset=$offset")
+            val url = URL(
+                "${TemplateItem.BASE}/api/templates?kind=all&limit=$limit" +
+                    "&offset=$offset&seed=$seed"
+            )
             val conn = open(url)
             try {
                 val code = conn.responseCode
@@ -156,7 +178,9 @@ object TemplateApi {
             durationS = o.optDouble("duration_s", 0.0),
             slots = o.optInt("slots", 0),
             tier = o.optString("tier"),
-            projects = projects
+            projects = projects,
+            previewAv1 = o.optBoolean("preview_av1", false),
+            previewVersion = o.optString("preview_v")
         )
     }
 
