@@ -355,6 +355,63 @@ fun audioWindowContains(samplePtsUs: Long, startUs: Long, durationUs: Long): Boo
 fun audioOutputPtsUs(samplePtsUs: Long, startUs: Long): Long =
     max(0L, samplePtsUs - startUs)
 
+/** Keputusan satu sampel audio terhadap jendela [startUs, startUs+durationUs). */
+enum class AudioSampleDecision { SKIP_BEFORE, WRITE, DONE }
+
+/**
+ * Sampel AAC hasil priming encoder ber-PTS negatif (-46ms, -23ms pada
+ * musik template 59). PTS negatif BUKAN akhir file: sampel sebelum
+ * titik mulai dilewati, sampel berikutnya tetap ditulis. Menganggap
+ * PTS negatif sebagai EOS membuat 0 sampel audio masuk file final
+ * (bug export v0.6.10 di HP user). sampleTime -1 = EOS extractor.
+ */
+fun audioSampleDecision(
+    samplePtsUs: Long,
+    startUs: Long,
+    durationUs: Long
+): AudioSampleDecision = when {
+    samplePtsUs == -1L -> AudioSampleDecision.DONE
+    samplePtsUs < 0L -> AudioSampleDecision.SKIP_BEFORE
+    samplePtsUs < startUs -> AudioSampleDecision.SKIP_BEFORE
+    samplePtsUs >= startUs + durationUs -> AudioSampleDecision.DONE
+    else -> AudioSampleDecision.WRITE
+}
+
+/** Jalur penggabungan musik, urut dari yang paling sederhana/kokoh. */
+enum class AudioMuxPath(val label: String) {
+    DIRECT_AAC_COPY("salin trek AAC asli"),
+    MIX_TRANSCODE("campur+transcode AAC"),
+    FIRST_TRACK_TRANSCODE("transcode trek pertama")
+}
+
+/**
+ * Satu trek AAC-LC tanpa keyframe volume/speed: salin apa adanya
+ * dulu (tanpa decode/encode, paling kokoh di HP lemah). Multi-track,
+ * volume berubah, atau speed: campur dulu. Transcode trek pertama
+ * selalu cadangan terakhir sebelum tanpa suara.
+ */
+fun audioMuxPathOrder(
+    trackCount: Int,
+    singleTrackIsAacLc: Boolean,
+    hasVolumeKeyframes: Boolean,
+    hasSpeedChange: Boolean
+): List<AudioMuxPath> =
+    if (trackCount == 1 && singleTrackIsAacLc &&
+        !hasVolumeKeyframes && !hasSpeedChange
+    ) {
+        listOf(
+            AudioMuxPath.DIRECT_AAC_COPY,
+            AudioMuxPath.MIX_TRANSCODE,
+            AudioMuxPath.FIRST_TRACK_TRANSCODE
+        )
+    } else {
+        listOf(
+            AudioMuxPath.MIX_TRANSCODE,
+            AudioMuxPath.FIRST_TRACK_TRANSCODE,
+            AudioMuxPath.DIRECT_AAC_COPY
+        )
+    }
+
 /** Pilihan fps export yang didukung sheet export. */
 val EXPORT_FPS_OPTIONS = listOf(30, 60)
 
@@ -583,22 +640,22 @@ data class ExportAttempt(
 )
 
 /**
- * Tangga percobaan v0.6.10. Diagnosis HP user: jalur surface hanya
- * menghasilkan 1 sampel di 720p, 540p, dan 360p — menurunkan
- * resolusi mengulang kegagalan yang sama. Percobaan pertama tetap
- * surface setelan user; percobaan berikutnya pindah ke byte-buffer
- * YUV (frame di-queue eksplisit dengan PTS, tanpa EGL window
- * surface encoder) pada setelan lebih ringan.
+ * Tangga percobaan v0.6.11. Jalur surface terbukti merender video di
+ * HP user (v0.6.10 percobaan 1 sampai verifikasi); byte-buffer
+ * menghasilkan 0 sampel, jadi dibuang dari tangga. Percobaan
+ * berikutnya surface setelan lebih ringan. Kegagalan audio tidak
+ * me-render ulang video: muxFinal mencoba jalur audio lain pada
+ * video temp yang sama.
  */
 fun exportAttempts(user: ExportSettings): List<ExportAttempt> {
     val lighter = ExportSettings("540p · ringan", 960, 540, 30, 0.7)
     val lightest = ExportSettings("360p · paling ringan", 640, 360, 24, 0.6)
-    val byteFirst = if (user.maxLongSide > lighter.maxLongSide) lighter else user
-    return listOf(
-        ExportAttempt(user, EncoderInputMode.SURFACE),
-        ExportAttempt(byteFirst, EncoderInputMode.BYTE_BUFFER),
-        ExportAttempt(lightest, EncoderInputMode.BYTE_BUFFER)
-    ).distinctBy { Triple(it.settings.maxLongSide, it.settings.fps, it.mode) }
+    val list = mutableListOf(ExportAttempt(user, EncoderInputMode.SURFACE))
+    if (user.maxLongSide > lighter.maxLongSide) {
+        list += ExportAttempt(lighter, EncoderInputMode.SURFACE)
+    }
+    list += ExportAttempt(lightest, EncoderInputMode.SURFACE)
+    return list.distinctBy { Triple(it.settings.maxLongSide, it.settings.fps, it.mode) }
 }
 
 /** Presentation time frame export (ns), frame 0 = 0 eksplisit. */
