@@ -259,6 +259,7 @@ object VideoExporter {
             muxer = muxerLocal
             var trackIndex = -1
             var muxerStarted = false
+            var writtenSamples = 0
             val info = MediaCodec.BufferInfo()
 
             suspend fun drain(endOfStream: Boolean) {
@@ -294,7 +295,6 @@ object VideoExporter {
                 }
             }
 
-            var writtenSamples = 0
             val totalFrames = max(1, ceil(durationUs.toDouble() * settings.fps / 1_000_000.0).toInt())
             var lastPercent = -1
             for (frame in 0 until totalFrames) {
