@@ -154,21 +154,22 @@ object VideoExporter {
             // di tahap gabung saja, verifikasi menerima hasil sah
             // perangkat lemah, dan percobaan berikutnya benar-benar
             // beda jalur (resolusi/fps/bitrate lebih ringan).
-            val attempts = exportAttemptSettings(settings)
+            val attempts = exportAttempts(settings)
             var verifiedAudio = false
             var stage = "menyiapkan render"
             val failures = mutableListOf<String>()
             var done = false
-            for ((attemptIndex, attemptSettings) in attempts.withIndex()) {
+            for ((attemptIndex, exportAttempt) in attempts.withIndex()) {
                 val attempt = attemptIndex + 1
+                val attemptSettings = exportAttempt.settings
                 try {
                     val (outW, outH) = outputSizeFor(
                         plan.width, plan.height, attemptSettings
                     )
                     videoTemp.delete(); finalTemp.delete()
-                    stage = "merender video ${outW}x$outH"
+                    stage = "merender video ${outW}x$outH jalur ${exportAttempt.mode.label}"
                     withContext(session.dispatcher) {
-                        encodeVideo(session, outW, outH, durationUs, attemptSettings, videoTemp) { percent ->
+                        encodeVideo(session, outW, outH, durationUs, attemptSettings, exportAttempt.mode, videoTemp) { percent ->
                             onProgress(8 + percent * 77 / 100, "Merender video…")
                         }
                     }
@@ -245,13 +246,20 @@ object VideoExporter {
         height: Int,
         durationUs: Long,
         settings: ExportSettings,
+        mode: EncoderInputMode,
         outFile: File,
         onPercent: (Int) -> Unit
     ) {
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
         format.setInteger(
             MediaFormat.KEY_COLOR_FORMAT,
-            MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+            if (mode == EncoderInputMode.SURFACE) {
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+            } else {
+                // Jalur byte-buffer: frame YUV di-queue eksplisit,
+                // tanpa EGL window surface encoder sama sekali.
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
+            }
         )
         format.setInteger(MediaFormat.KEY_BIT_RATE, (videoBitrate(width, height, settings.fps) * settings.bitrateScale).toInt())
         format.setInteger(MediaFormat.KEY_FRAME_RATE, settings.fps)
@@ -267,12 +275,25 @@ object VideoExporter {
         } catch (e: Exception) {
             // Encoder lama tanpa mode bitrate: lanjut bawaan.
         }
+        // Tanpa B-frame: output tidak menunggu frame masa depan,
+        // drain berkala langsung menghasilkan sampel.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                format.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            } catch (e: Exception) {
+                // Encoder tanpa dukungan key ini: lanjut bawaan.
+            }
+        }
 
         val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         var muxer: MediaMuxer? = null
         try {
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            val surface = codec.createInputSurface()
+            val surface = if (mode == EncoderInputMode.SURFACE) {
+                codec.createInputSurface()
+            } else {
+                null
+            }
             codec.start()
             val muxerLocal = MediaMuxer(
                 outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
@@ -308,8 +329,8 @@ object VideoExporter {
                         }
                         index >= 0 -> {
                             val buffer = codec.getOutputBuffer(index)
-                            if (buffer != null && info.size > 0 &&
-                                info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0
+                            if (buffer != null &&
+                                isCountableEncoderSample(info.flags, info.size)
                             ) {
                                 if (!muxerStarted) throw IllegalStateException("Muxer belum mulai")
                                 buffer.position(info.offset)
@@ -331,14 +352,28 @@ object VideoExporter {
                 currentCoroutineContext().ensureActive()
                 val timeUs = frame.toLong() * 1_000_000L / settings.fps
                 drain(false)
-                session.renderFrameToSurface(timeUs, surface, width, height, timeUs * 1000L)
+                if (mode == EncoderInputMode.SURFACE) {
+                    session.renderFrameToSurface(
+                        timeUs, surface!!, width, height,
+                        exportPresentationTimeNs(frame, settings.fps)
+                    )
+                } else {
+                    queueYuvFrame(codec, session, timeUs, width, height)
+                }
+                // Drain sesudah tiap frame juga: output encoder tidak
+                // menumpuk sampai akhir, sampel terhitung berkala.
+                drain(false)
                 val percent = (frame + 1) * 100 / totalFrames
                 if (percent != lastPercent) {
                     lastPercent = percent
                     onPercent(percent)
                 }
             }
-            codec.signalEndOfInputStream()
+            if (mode == EncoderInputMode.SURFACE) {
+                codec.signalEndOfInputStream()
+            } else {
+                queueYuvEndOfStream(codec)
+            }
             drain(true)
             check(muxerStarted && writtenSamples >= maxOf(10, totalFrames / 3)) {
                 "Encoder video tidak menghasilkan sampel utuh " +
@@ -357,6 +392,54 @@ object VideoExporter {
                 muxer?.release()
             } catch (e: Exception) {
                 // Abaikan saat cleanup.
+            }
+        }
+    }
+
+    /** Queue satu frame bitmap sesi sebagai YUV420 ke encoder. */
+    private suspend fun queueYuvFrame(
+        codec: MediaCodec,
+        session: RenderSession,
+        timeUs: Long,
+        width: Int,
+        height: Int
+    ) {
+        val index = dequeueInputIndex(codec)
+        val image = codec.getInputImage(index)
+            ?: throw IllegalStateException("Encoder tidak memberi input image YUV")
+        val bitmap = session.renderFrameBitmap(timeUs, width, height)
+        try {
+            val pixels = IntArray(width * height)
+            bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+            val planes = image.planes
+            check(planes.size >= 3) { "Plane YUV encoder tidak lengkap" }
+            argbToYuv420Planes(
+                pixels, width, height,
+                planes[0].buffer, planes[0].rowStride,
+                planes[1].buffer, planes[1].rowStride, planes[1].pixelStride,
+                planes[2].buffer, planes[2].rowStride, planes[2].pixelStride
+            )
+        } finally {
+            bitmap.recycle()
+        }
+        codec.queueInputBuffer(index, 0, 0, timeUs, 0)
+    }
+
+    private suspend fun queueYuvEndOfStream(codec: MediaCodec) {
+        val index = dequeueInputIndex(codec)
+        codec.queueInputBuffer(
+            index, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM
+        )
+    }
+
+    private suspend fun dequeueInputIndex(codec: MediaCodec): Int {
+        val deadlineMs = System.currentTimeMillis() + 20_000L
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val index = codec.dequeueInputBuffer(10_000)
+            if (index >= 0) return index
+            check(System.currentTimeMillis() <= deadlineMs) {
+                "Encoder tidak memberi input buffer YUV"
             }
         }
     }
