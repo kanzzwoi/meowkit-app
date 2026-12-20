@@ -160,6 +160,7 @@ class V066LogicTest {
             listOf(0f to 0f, 1f to 0f, 0f to 1f, 1f to 1f),
             overdraw = 0.25f, backingW = 600, backingH = 600, marginPx = 0
         )
-        assertEquals(PixelRect(100, 100, 400, 400), od)
+        // +1 piksel konservatif di tepi kanan/bawah.
+        assertEquals(PixelRect(100, 100, 401, 401), od)
     }
 }
