@@ -334,7 +334,9 @@ class RenderSession private constructor(
                                 attempt++
                                 try {
                                     downloadedTracks = TemplateJob
-                                        .downloadTracks(item.id, plan.tracksFile)
+                                        .downloadTracks(
+                                            item.id, plan.tracksFile, plan.assetSig
+                                        )
                                 } catch (e: Exception) {
                                     lastError = e
                                 }
@@ -366,7 +368,8 @@ class RenderSession private constructor(
                                     downloadedLiveText = LiveTextData.parse(
                                         TemplateJob.downloadBytes(
                                             TemplateJob.amAssetUrl(
-                                                item.id, plan.liveTextFile
+                                                item.id, plan.liveTextFile,
+                                                plan.assetSig
                                             )
                                         )
                                     )
@@ -418,7 +421,7 @@ class RenderSession private constructor(
                         ) {
                             for (key in fontKeys) {
                                 val face = loadTemplateFont(
-                                    context, item.id, key
+                                    context, item.id, key, plan.assetSig
                                 )
                                 if (face != null) {
                                     downloadedTypefaces[key] = face
@@ -431,7 +434,9 @@ class RenderSession private constructor(
                             }
                         }
                         val downloadedShaders =
-                            TemplateJob.downloadShaders(item.id, plan.shaderFiles)
+                            TemplateJob.downloadShaders(
+                                item.id, plan.shaderFiles, plan.assetSig
+                            )
                         if ((plan.shaderFiles.keys - downloadedShaders.keys).isNotEmpty()) {
                             dataNotes += "Sebagian file efek gagal diunduh, " +
                                 "efek itu dilewati saat render."
@@ -440,7 +445,9 @@ class RenderSession private constructor(
                         for (file in TemplateJob.collectAssetFiles(plan.root)) {
                             try {
                                 assetBytes[file] = TemplateJob.downloadBytes(
-                                    TemplateJob.amAssetUrl(item.id, file)
+                                    TemplateJob.amAssetUrl(
+                                        item.id, file, plan.assetSig
+                                    )
                                 )
                             } catch (e: Exception) {
                                 dataNotes +=
@@ -501,7 +508,8 @@ class RenderSession private constructor(
                         audioStartS = plan.audioStartS, audioTimelineStartS = plan.audioTimelineStartS,
                         unsupported = plan.unsupported,
                         slotStartsUs = plan.slotStartsUs,
-                        reason = "Data gerakan template gagal diunduh."
+                        reason = "Data gerakan template gagal diunduh.",
+                        assetSig = plan.assetSig
                     )
                 }
             }
@@ -590,7 +598,8 @@ class RenderSession private constructor(
         private suspend fun loadTemplateFont(
             context: Context,
             templateId: String,
-            fontKey: String
+            fontKey: String,
+            assetSig: String = ""
         ): android.graphics.Typeface? = withContext(Dispatchers.IO) {
             try {
                 val dir = File(context.cacheDir, "template-fonts")
@@ -598,9 +607,14 @@ class RenderSession private constructor(
                 val safe = fontKey.replace(Regex("[^A-Za-z0-9._-]"), "_")
                 val file = File(dir, "$safe.font")
                 if (!file.exists() || file.length() == 0L) {
+                    val sig = if (assetSig.isNotBlank()) {
+                        "?s=${android.net.Uri.encode(assetSig)}"
+                    } else {
+                        ""
+                    }
                     val bytes = TemplateJob.downloadBytes(
                         "${id.meowku.meowkit.data.TemplateItem.BASE}" +
-                            "/api/t/$templateId/font/$fontKey"
+                            "/api/t/$templateId/font/$fontKey$sig"
                     )
                     if (bytes.isEmpty()) return@withContext null
                     val tmp = File(dir, "$safe.tmp")
