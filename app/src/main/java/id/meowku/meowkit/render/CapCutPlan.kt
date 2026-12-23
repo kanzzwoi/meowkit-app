@@ -611,7 +611,8 @@ class CapCutPlan(
     val assetUrls: Map<String, String>,
     val videoAssetIds: Set<String>,
     override val audioTracks: List<AudioTrackSpec> = emptyList(),
-    override val defaultSlotPhotoUrls: List<String?> = emptyList()
+    override val defaultSlotPhotoUrls: List<String?> = emptyList(),
+    override val assetSig: String = ""
 ) : RenderPlan {
     override val modeLabel: String = "Mode CapCut pendekatan"
     override val modeDescription: String =
@@ -625,14 +626,16 @@ class CapCutPlan(
 /** Parser draft CapCut dari job. Null bila tidak ada segmen visual. */
 object CapCutParser {
 
-    fun mediaUrl(templateId: String, materialId: String): String =
-        "${TemplateItem.BASE}/api/t/$templateId/media/$materialId"
+    fun mediaUrl(templateId: String, materialId: String, assetSig: String = ""): String =
+        "${TemplateItem.BASE}/api/t/$templateId/media/$materialId" +
+            if (assetSig.isNotBlank()) "?s=$assetSig" else ""
 
     fun parse(
         item: TemplateItem,
         root: JSONObject,
         slotCount: Int,
-        defaultSlotPhotoUrls: List<String?>
+        defaultSlotPhotoUrls: List<String?>,
+        assetSig: String = ""
     ): CapCutPlan? {
         val draft = root.optJSONObject("draft") ?: return null
         val materials = draft.optJSONObject("materials") ?: return null
@@ -729,7 +732,7 @@ object CapCutParser {
                 when (type) {
                     "audio" -> {
                         parseAudioSegment(
-                            item, seg, mat, startUs, durationUs, extras, byId
+                            item, seg, mat, startUs, durationUs, extras, byId, assetSig
                         )?.let { audioSpecs += it }
                     }
                     "filter" -> {
@@ -762,7 +765,7 @@ object CapCutParser {
                             }
                             assetId = matId
                             isVideo = mat.optString("type") == "video"
-                            assetUrls[matId] = mediaUrl(item.id, matId)
+                            assetUrls[matId] = mediaUrl(item.id, matId, assetSig)
                             if (isVideo) videoAssetIds += matId
                         }
                         val clip = seg.optJSONObject("clip")
@@ -924,7 +927,8 @@ object CapCutParser {
             assetUrls = assetUrls,
             videoAssetIds = videoAssetIds,
             audioTracks = mergedAudio,
-            defaultSlotPhotoUrls = defaultSlotPhotoUrls
+            defaultSlotPhotoUrls = defaultSlotPhotoUrls,
+            assetSig = assetSig
         )
     }
 
@@ -972,7 +976,8 @@ object CapCutParser {
         startUs: Long,
         durationUs: Long,
         extras: JSONArray?,
-        byId: Map<String, Pair<String, JSONObject>>
+        byId: Map<String, Pair<String, JSONObject>>,
+        assetSig: String = ""
     ): AudioTrackSpec? {
         val matId = seg.optString("material_id", "")
         if (matId.isBlank() || durationUs <= 0) return null
@@ -1009,7 +1014,7 @@ object CapCutParser {
         }
         keyframes.sortBy { it[0] }
         return AudioTrackSpec(
-            url = mediaUrl(item.id, matId),
+            url = mediaUrl(item.id, matId, assetSig),
             startS = startS,
             durS = durS,
             srcS = (source?.optLong("start", 0L) ?: 0L) / 1_000_000.0,
