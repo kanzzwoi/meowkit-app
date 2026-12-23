@@ -2,6 +2,7 @@ package id.meowku.meowkit.render
 
 import android.graphics.Color
 import android.net.Uri
+import id.meowku.meowkit.data.TemplateApi
 import id.meowku.meowkit.data.TemplateItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -52,6 +53,8 @@ sealed interface RenderPlan {
     val audioTracks: List<AudioTrackSpec> get() = emptyList()
     /** URL foto bawaan per slot (sama seperti preview), null bila tidak ada. */
     val defaultSlotPhotoUrls: List<String?> get() = emptyList()
+    /** Tanda tangan aset (?s=) untuk unduhan /am/..., /media/..., /font/. */
+    val assetSig: String get() = ""
 }
 
 class AmPlan(
@@ -73,7 +76,8 @@ class AmPlan(
     val slotStartsUs: List<Long>,
     val liveTextFile: String? = null,
     override val audioTracks: List<AudioTrackSpec> = emptyList(),
-    override val defaultSlotPhotoUrls: List<String?> = emptyList()
+    override val defaultSlotPhotoUrls: List<String?> = emptyList(),
+    override val assetSig: String = ""
 ) : RenderPlan {
     override val modeLabel: String = "Mode layer + efek template"
     override val modeDescription: String =
@@ -92,7 +96,8 @@ class SimplePlan(
     override val unsupported: List<String>,
     val slotStartsUs: List<Long>,
     val reason: String,
-    override val defaultSlotPhotoUrls: List<String?> = emptyList()
+    override val defaultSlotPhotoUrls: List<String?> = emptyList(),
+    override val assetSig: String = ""
 ) : RenderPlan {
     override val supportedEffects: List<String> = emptyList()
     override val modeLabel: String = "Mode sederhana"
@@ -409,8 +414,8 @@ object TemplateJob {
             }
         }
         try {
-            val body = httpGetText("${TemplateItem.BASE}/api/t/${item.id}/job")
-            parsePlan(item, JSONObject(body)).also { plan ->
+            val root = TemplateApi.fetchJob(item.id)
+            parsePlan(item, root).also { plan ->
                 if (plan !is SimplePlan) {
                     synchronized(planCache) {
                         planCache[item.id] =
@@ -435,6 +440,7 @@ object TemplateJob {
     }
 
     private fun parsePlan(item: TemplateItem, root: JSONObject): RenderPlan {
+        val assetSig = root.optString("assetSig", "")
         val slots = root.optJSONArray("slots")
         val slotStarts = mutableListOf<Long>()
         val slotAmKeys = mutableListOf<String>()
@@ -451,9 +457,9 @@ object TemplateJob {
                 val slotMaterial = s.optJSONArray("materials")
                     ?.optString(0, "") ?: ""
                 defaultPhotoUrls += when {
-                    amKey.isNotBlank() -> amAssetUrl(item.id, amKey)
+                    amKey.isNotBlank() -> amAssetUrl(item.id, amKey, assetSig)
                     slotMaterial.isNotBlank() ->
-                        CapCutParser.mediaUrl(item.id, slotMaterial)
+                        CapCutParser.mediaUrl(item.id, slotMaterial, assetSig)
                     else -> null
                 }
             }
@@ -463,17 +469,20 @@ object TemplateJob {
         val scene = root.optJSONObject("scene")
         if (engine == "am" && scene != null) {
             return parseAm(
-                item, root, scene, slotStarts, slotAmKeys, slotCount, defaultPhotoUrls
+                item, root, scene, slotStarts, slotAmKeys, slotCount,
+                defaultPhotoUrls, assetSig
             )
         }
         // CapCut: renderer pendekatan native dari draft-nya sendiri.
         // Gagal parse / tidak ada segmen visual -> mode sederhana lama.
         val capCut = try {
-            CapCutParser.parse(item, root, slotCount, defaultPhotoUrls)
+            CapCutParser.parse(item, root, slotCount, defaultPhotoUrls, assetSig)
         } catch (e: Exception) {
             null
         }
-        return capCut ?: parseSimple(item, root, slotStarts, slotCount, defaultPhotoUrls)
+        return capCut ?: parseSimple(
+            item, root, slotStarts, slotCount, defaultPhotoUrls, assetSig
+        )
     }
 
     private fun parseSimple(
@@ -481,7 +490,8 @@ object TemplateJob {
         root: JSONObject,
         slotStarts: List<Long>,
         slotCount: Int,
-        defaultPhotoUrls: List<String?> = emptyList()
+        defaultPhotoUrls: List<String?> = emptyList(),
+        assetSig: String = ""
     ): RenderPlan {
         val meta = root.optJSONObject("meta")
         val draft = root.optJSONObject("draft")
@@ -498,7 +508,7 @@ object TemplateJob {
         if (audios != null && audios.length() > 0) {
             val audioId = audios.optJSONObject(0)?.optString("id", "") ?: ""
             if (audioId.isNotBlank()) {
-                audioUrl = "${TemplateItem.BASE}/api/t/${item.id}/media/${Uri.encode(audioId)}"
+                audioUrl = CapCutParser.mediaUrl(item.id, audioId, assetSig)
             }
         }
         val unsupported = mutableListOf("efek, animasi, dan transisi CapCut")
@@ -514,7 +524,8 @@ object TemplateJob {
             slotStartsUs = slotStarts,
             reason = "Template CapCut dirender dengan mode ini karena mesin " +
                 "render CapCut tidak bisa ditiru persis di aplikasi ini.",
-            defaultSlotPhotoUrls = defaultPhotoUrls
+            defaultSlotPhotoUrls = defaultPhotoUrls,
+            assetSig = assetSig
         )
     }
 
@@ -537,7 +548,8 @@ object TemplateJob {
         slotStarts: List<Long>,
         slotAmKeys: List<String>,
         slotCount: Int,
-        defaultPhotoUrls: List<String?> = emptyList()
+        defaultPhotoUrls: List<String?> = emptyList(),
+        assetSig: String = ""
     ): RenderPlan {
         val width = scene.optInt("width", 720).coerceAtLeast(2)
         val height = scene.optInt("height", 1280).coerceAtLeast(2)
@@ -574,7 +586,7 @@ object TemplateJob {
                     }
                 }
                 audioTracks += AudioTrackSpec(
-                    url = amAssetUrl(item.id, file),
+                    url = amAssetUrl(item.id, file, assetSig),
                     startS = entry.optDouble("start", 0.0),
                     durS = entry.optDouble("dur", 0.0),
                     srcS = entry.optDouble("src", 0.0),
@@ -634,7 +646,8 @@ object TemplateJob {
                 audioTimelineStartS = audioTimelineStartS,
                 unsupported = unsupported, slotStartsUs = slotStarts,
                 reason = "Layer foto template ini tidak terbaca, jadi dipakai mode sederhana.",
-                defaultSlotPhotoUrls = defaultPhotoUrls
+                defaultSlotPhotoUrls = defaultPhotoUrls,
+                assetSig = assetSig
             )
         }
         return AmPlan(
@@ -651,7 +664,8 @@ object TemplateJob {
             slotStartsUs = slotStarts,
             liveTextFile = scene.optString("liveText", "").ifBlank { null },
             audioTracks = audioTracks,
-            defaultSlotPhotoUrls = defaultPhotoUrls
+            defaultSlotPhotoUrls = defaultPhotoUrls,
+            assetSig = assetSig
         )
     }
 
@@ -1289,8 +1303,13 @@ object TemplateJob {
         return Color.argb(a, ch(0), ch(1), ch(2))
     }
 
-    fun amAssetUrl(templateId: String, file: String): String =
-        "${TemplateItem.BASE}/api/t/$templateId/am/${Uri.encode(file, "/")}"
+    /**
+     * URL aset AM (/am/...). Sejak protokol v2 server mewajibkan
+     * `?s={assetSig}` dari job; tanpa itu balas 403 bukan yg.
+     */
+    fun amAssetUrl(templateId: String, file: String, assetSig: String = ""): String =
+        "${TemplateItem.BASE}/api/t/$templateId/am/${Uri.encode(file, "/")}" +
+            if (assetSig.isNotBlank()) "?s=${Uri.encode(assetSig)}" else ""
 
     /** Kumpulkan semua file aset gambar yang dipakai layer (termasuk embed). */
     fun collectAssetFiles(scene: AmScene): List<String> {
@@ -1361,9 +1380,13 @@ object TemplateJob {
     }
 
     /** Unduh tracks.bin.gz dan decode Float32 little-endian. */
-    suspend fun downloadTracks(templateId: String, tracksFile: String): FloatArray =
+    suspend fun downloadTracks(
+        templateId: String,
+        tracksFile: String,
+        assetSig: String = ""
+    ): FloatArray =
         withContext(Dispatchers.IO) {
-            val bytes = httpGetBytes(amAssetUrl(templateId, tracksFile))
+            val bytes = httpGetBytes(amAssetUrl(templateId, tracksFile, assetSig))
             val raw = if (bytes.size > 2 &&
                 bytes[0] == 0x1f.toByte() && bytes[1] == 0x8b.toByte()
             ) {
@@ -1384,12 +1407,13 @@ object TemplateJob {
     /** Unduh semua file .frag efek (runtime, tidak ditanam di APK). */
     suspend fun downloadShaders(
         templateId: String,
-        shaderFiles: Map<String, String>
+        shaderFiles: Map<String, String>,
+        assetSig: String = ""
     ): Map<String, String> = withContext(Dispatchers.IO) {
         val out = mutableMapOf<String, String>()
         for ((key, file) in shaderFiles) {
             try {
-                out[key] = httpGetText(amAssetUrl(templateId, file))
+                out[key] = httpGetText(amAssetUrl(templateId, file, assetSig))
             } catch (e: Exception) {
                 // Shader yang gagal diunduh: efeknya dilewati aman saat render
                 // dan dicatat sebagai catatan sesi, bukan crash.
