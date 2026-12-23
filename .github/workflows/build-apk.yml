@@ -58,13 +58,13 @@ jobs:
       - name: Siapkan nama file APK
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk dist/meowkit-v0.6.11.apk
+          cp app/build/outputs/apk/release/app-release.apk dist/meowkit-v0.6.12.apk
           ls -lh dist/
 
       - name: Verifikasi tanda tangan release key
         run: |
           APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
-          "$APKSIGNER" verify --print-certs dist/meowkit-v0.6.11.apk | tee /tmp/certs.txt
+          "$APKSIGNER" verify --print-certs dist/meowkit-v0.6.12.apk | tee /tmp/certs.txt
           DIGEST=$(grep -i "SHA-256 digest" /tmp/certs.txt | head -1 | sed 's/.*: //' | tr -d ': ' | tr 'A-F' 'a-f')
           echo "Signer SHA-256: $DIGEST"
           test "$DIGEST" = "922907ccfa442d90b505b777461b9f2004ba6255b880f2e2abfdc41fa8ddfa01"
@@ -72,22 +72,23 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: meowkit-v0.6.11-apk
-          path: dist/meowkit-v0.6.11.apk
+          name: meowkit-v0.6.12-apk
+          path: dist/meowkit-v0.6.12.apk
 
-      - name: Buat / perbarui GitHub Release v0.6.11
+      - name: Buat / perbarui GitHub Release v0.6.12
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.6.11
-          name: Meowkit v0.6.11
+          tag_name: v0.6.12
+          name: Meowkit v0.6.12
           body: |
-            Aplikasi Android Meowkit v0.6.11 — perbaiki musik export yang hilang karena PTS negatif priming AAC.
+            Aplikasi Android Meowkit v0.6.12 — perbaiki fitur template setelah templateviral.web.id pindah ke protokol v2.
 
-            - Diagnosis HP user: encoder surface hanya menghasilkan 1 sampel di 720p, 540p, dan 360p. Sekarang PTS frame 0 diset eksplisit, output encoder di-drain tiap frame, tanpa B-frame, dan percobaan berikutnya pindah ke jalur byte-buffer YUV (frame di-queue eksplisit, tanpa EGL surface encoder) — bukan mengulang surface yang sama pada resolusi lebih kecil.
-            - Diagnosis kegagalan di Storage menyebut jalur encoder tiap percobaan.
-            - Tetap: katalog semua template, autoplay nunggu 3 detik, perbaikan teks, preview editor v0.6.5, Storage 24 jam, export latar belakang maks 1 render.
+            - Klien protokol v2 baru (`TvProtocol.kt`): handshake kunci server + cookie guest (`__Host-tv-page`), header `x-tv-proto: 2`, HPKE P-256 + HKDF-SHA256 + AES-256-GCM, respons gzip. Semua endpoint JSON (katalog, detail, job, resolve-link, imports) sekarang lewat jalur ini.
+            - Unduhan aset (`/am/...`, `/media/...`, `/font/...`, tracks, shader, audio CapCut, font asli, teks live) membawa `?s={assetSig}` dari job — tanpa itu server balas 403.
+            - Job template diambil lewat `TemplateApi.fetchJob`; cookie guest disimpan persisten di SharedPreferences.
+            - Unit test baru: round-trip HPKE, penolakan AAD/kunci salah, dan penyusunan URL bertanda tangan aset.
 
             Pengguna v0.2.1 ke atas bisa langsung install menimpa (release key sama).
 
-            Install: unduh `meowkit-v0.6.11.apk`, buka file-nya, izinkan install dari sumber tidak dikenal bila diminta Android.
-          files: dist/meowkit-v0.6.11.apk
+            Install: unduh `meowkit-v0.6.12.apk`, buka file-nya, izinkan install dari sumber tidak dikenal bila diminta Android.
+          files: dist/meowkit-v0.6.12.apk
