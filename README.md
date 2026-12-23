@@ -1,11 +1,25 @@
 # Meowkit (Android)
 
-Aplikasi Android Meowkit v0.6.7 — Kotlin + Jetpack Compose, package `id.meowku.meowkit`.
+Aplikasi Android Meowkit v0.6.12 — Kotlin + Jetpack Compose, package `id.meowku.meowkit`.
 
-Unduh APK: lihat halaman **Releases** repo ini (`meowkit-v0.6.7.apk`), lalu install di HP.
+Unduh APK: lihat halaman **Releases** repo ini (`meowkit-v0.6.12.apk`), lalu install di HP.
 Kalau Android minta izin "install dari sumber tidak dikenal", izinkan untuk browser/file manager yang kamu pakai membuka APK-nya.
 Pengguna v0.2.1/v0.2.2 bisa langsung install menimpa; pengguna v0.2.0 (debug key) harus uninstall dulu.
 
+
+## v0.6.12
+
+- **Fitur template jalan lagi setelah templateviral.web.id pindah ke
+  protokol v2.** Klien baru `data/TvProtocol.kt`: handshake kunci server +
+  cookie guest `__Host-tv-page`, header `x-tv-proto: 2`, HPKE P-256
+  (DHKEM) + HKDF-SHA256 + AES-256-GCM, respons JSON gzip. Semua endpoint
+  JSON (katalog, detail, job, resolve-link, imports) lewat jalur ini;
+  cookie guest disimpan persisten di SharedPreferences.
+- **Aset bertanda tangan:** unduhan `/am/...`, `/media/...`, `/font/...`,
+  tracks, shader, audio CapCut, font asli, dan teks live membawa
+  `?s={assetSig}` dari job template (tanpa itu server balas 403).
+- **Unit test baru:** round-trip HPKE seal/open, penolakan AAD salah dan
+  kunci penerima salah, serta penyusunan URL aset bertanda tangan.
 
 ## v0.6.7
 
