@@ -6,8 +6,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.UUID
 
 /** Satu varian ukuran dari paket template yang sama (field `projects`). */
@@ -43,7 +41,9 @@ data class TemplateItem(
         get() = "$BASE/api/t/$id/preview.mp4?codec=av1" +
             if (previewVersion.isNotBlank()) "&v=$previewVersion" else ""
     /** URL media bawaan template (foto slot/overlay/musik) per material id. */
-    fun mediaUrl(materialId: String): String = "$BASE/api/t/$id/media/$materialId"
+    fun mediaUrl(materialId: String, assetSig: String = ""): String =
+        "$BASE/api/t/$id/media/$materialId" +
+            if (assetSig.isNotBlank()) "?s=$assetSig" else ""
     val appLabel: String get() = if (app == "capcut") "CapCut" else "Alight Motion"
     val durationLabel: String
         get() {
@@ -72,6 +72,11 @@ data class ImportResult(
 /**
  * Katalog + impor template dari API templateviral, tidak ditanam di APK.
  *
+ * Sejak 23 Des 2026 server memakai protokol v2: JSON terenkripsi HPKE +
+ * cookie guest `__Host-tv-page` (lihat [TvProtocol]). Akibatnya semua
+ * endpoint JSON (katalog, detail, job, resolve-link, imports) harus
+ * lewat [TvProtocol], bukan HTTP biasa.
+ *
  * Impor link (teruji 19 Des 2026):
  * - POST /api/imports {"url": link} menerima link CapCut / Alight Motion.
  *   Link TikTok/YouTube lewat POST /api/resolve-link dulu untuk mencari
@@ -89,6 +94,18 @@ object TemplateApi {
     private const val KEY_COOKIES = "guest_cookies"
     private const val KEY_IMPORTED_IDS = "imported_ids"
 
+    /** Cookie guest disimpan di SharedPreferences agar polling impor tahan proses mati. */
+    private class PrefsCookieStore(context: Context) : TvCookieStore {
+        private val prefs = context.applicationContext
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+        override fun load(): String? = prefs.getString(KEY_COOKIES, null)
+
+        override fun save(cookie: String) {
+            prefs.edit().putString(KEY_COOKIES, cookie).apply()
+        }
+    }
+
     // ------------------------------------------------------------ katalog
 
     /**
@@ -103,38 +120,43 @@ object TemplateApi {
         seed: Int = 0
     ): TemplatePage =
         withContext(Dispatchers.IO) {
-            val url = URL(
-                "${TemplateItem.BASE}/api/templates?kind=all&limit=$limit" +
-                    "&offset=$offset&seed=$seed"
+            val res = TvProtocol.get(
+                null,
+                "/api/templates?kind=all&limit=$limit" +
+                    "&offset=$offset&seed=$seed&_tv=2"
             )
-            val conn = open(url)
-            try {
-                val code = conn.responseCode
-                if (code !in 200..299) {
-                    throw IllegalStateException("Server template balas kode $code")
-                }
-                val body = conn.inputStream.bufferedReader().use { it.readText() }
-                parsePage(JSONObject(body))
-            } finally {
-                conn.disconnect()
+            val json = res.json
+            if (!res.isOk || json == null) {
+                throw IllegalStateException(
+                    "Server template balas kode ${res.code}" +
+                        (res.error?.let { " ($it)" } ?: "")
+                )
             }
+            parsePage(json)
         }
 
     /** Detail satu template (untuk varian terpilih / hasil impor). */
     suspend fun fetchDetail(id: String): TemplateItem = withContext(Dispatchers.IO) {
-        val conn = open(URL("${TemplateItem.BASE}/api/t/$id"))
-        try {
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                throw IllegalStateException("Template tidak ditemukan (kode $code)")
-            }
-            val body = conn.inputStream.bufferedReader().use { it.readText() }
-            val root = JSONObject(body)
-            // Detail bisa terbungkus {"item": {...}} atau langsung objeknya.
-            parseItem(root.optJSONObject("item") ?: root)
-        } finally {
-            conn.disconnect()
+        val res = TvProtocol.get(null, "/api/t/$id")
+        val json = res.json
+        if (!res.isOk || json == null) {
+            throw IllegalStateException("Template tidak ditemukan (kode ${res.code})")
         }
+        // Detail bisa terbungkus {"item": {...}} atau langsung objeknya.
+        parseItem(json.optJSONObject("item") ?: json)
+    }
+
+    /** Data job mentah (GET /api/t/{id}/job) untuk renderer. */
+    suspend fun fetchJob(id: String): JSONObject = withContext(Dispatchers.IO) {
+        val res = TvProtocol.get(null, "/api/t/$id/job")
+        val json = res.json
+        if (!res.isOk || json == null) {
+            throw IllegalStateException(
+                "Server template balas kode ${res.code}" +
+                    (res.error?.let { " ($it)" } ?: "")
+            )
+        }
+        json
     }
 
     private fun parsePage(root: JSONObject): TemplatePage {
@@ -231,8 +253,9 @@ object TemplateApi {
     ): Pair<String, JSONObject?> {
         val key = UUID.randomUUID().toString().replace("-", "")
         val body = JSONObject().put("url", link).put("key", key)
-        val (code, json) = postJson(context, "/api/resolve-link", body)
-        if (code !in 200..299 || json == null) {
+        val res = TvProtocol.post(PrefsCookieStore(context), "/api/resolve-link", body)
+        val json = res.json
+        if (!res.isOk || json == null) {
             throw IllegalStateException(
                 "Link video itu tidak bisa dibaca. Pastikan link TikTok/YouTube-nya benar."
             )
@@ -282,13 +305,15 @@ object TemplateApi {
         onStep("Mengirim link ke server template…")
         val body = JSONObject().put("url", link)
         if (sourcePost != null) body.put("source_post", sourcePost)
-        val (code, json) = postJson(context, "/api/imports", body)
-        if (code == 400) {
+        val store = PrefsCookieStore(context)
+        val res = TvProtocol.post(store, "/api/imports", body)
+        if (res.code == 400) {
             throw IllegalArgumentException(
                 "Link itu bukan link template CapCut/Alight Motion. " +
                     "Tempel link template-nya, atau link video TikTok/YouTube-nya."
             )
         }
+        val json = res.json
         if (json == null) {
             throw IllegalStateException("Server template tidak menjawab. Coba lagi sebentar.")
         }
@@ -309,8 +334,9 @@ object TemplateApi {
         val deadline = System.currentTimeMillis() + 180_000L
         while (System.currentTimeMillis() < deadline) {
             delay(2_500L)
-            val (pollCode, poll) = getJson(context, "/api/imports/$importId")
-            if (pollCode == 404 || poll == null) {
+            val pollRes = TvProtocol.get(store, "/api/imports/$importId")
+            val poll = pollRes.json
+            if (pollRes.code == 404 || poll == null) {
                 throw IllegalStateException(
                     "Sesi impor kedaluwarsa. Tempel link-nya lagi ya."
                 )
@@ -389,82 +415,12 @@ object TemplateApi {
         return out
     }
 
-    // ------------------------------------------------------------ HTTP + cookie
-
-    private fun open(url: URL): HttpURLConnection =
-        (url.openConnection() as HttpURLConnection).apply {
-            connectTimeout = 15_000
-            readTimeout = 30_000
-            setRequestProperty("Accept", "application/json")
-            setRequestProperty("User-Agent", "MeowkitApp/0.5.0 (Android)")
-        }
-
-    private fun loadCookies(context: Context): String? =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_COOKIES, null)
-
-    private fun saveCookies(context: Context, conn: HttpURLConnection) {
-        val setCookies = conn.headerFields.entries
-            .filter { it.key.equals("Set-Cookie", ignoreCase = true) }
-            .flatMap { it.value }
-        if (setCookies.isEmpty()) return
-        val pairs = setCookies.mapNotNull { raw ->
-            val first = raw.substringBefore(';').trim()
-            if (first.contains('=')) first else null
-        }
-        if (pairs.isEmpty()) return
-        // Gabung dengan cookie lama (nama sama ditimpa yang baru).
-        val merged = LinkedHashMap<String, String>()
-        loadCookies(context)?.split("; ")?.forEach { pair ->
-            val name = pair.substringBefore('=')
-            if (name.isNotBlank()) merged[name] = pair
-        }
-        for (pair in pairs) merged[pair.substringBefore('=')] = pair
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString(KEY_COOKIES, merged.values.joinToString("; "))
-            .apply()
-    }
+    // ------------------------------------------------------------ prefs
 
     private fun rememberImported(context: Context, ids: List<String>) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val old = prefs.getString(KEY_IMPORTED_IDS, "") ?: ""
         val all = (old.split(",").filter { it.isNotBlank() } + ids).distinct()
         prefs.edit().putString(KEY_IMPORTED_IDS, all.joinToString(",")).apply()
-    }
-
-    private fun postJson(
-        context: Context,
-        path: String,
-        body: JSONObject
-    ): Pair<Int, JSONObject?> {
-        val conn = open(URL(TemplateItem.BASE + path))
-        try {
-            conn.requestMethod = "POST"
-            conn.doOutput = true
-            conn.setRequestProperty("Content-Type", "application/json")
-            loadCookies(context)?.let { conn.setRequestProperty("Cookie", it) }
-            conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-            val code = conn.responseCode
-            saveCookies(context, conn)
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val text = stream?.bufferedReader()?.use { it.readText() } ?: ""
-            return code to runCatching { JSONObject(text) }.getOrNull()
-        } finally {
-            conn.disconnect()
-        }
-    }
-
-    private fun getJson(context: Context, path: String): Pair<Int, JSONObject?> {
-        val conn = open(URL(TemplateItem.BASE + path))
-        try {
-            loadCookies(context)?.let { conn.setRequestProperty("Cookie", it) }
-            val code = conn.responseCode
-            saveCookies(context, conn)
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val text = stream?.bufferedReader()?.use { it.readText() } ?: ""
-            return code to runCatching { JSONObject(text) }.getOrNull()
-        } finally {
-            conn.disconnect()
-        }
     }
 }
